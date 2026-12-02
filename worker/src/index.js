@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.15.0";
+const PANEL_VERSION = "0.16.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -454,6 +454,48 @@ async function runUpdate(env) {
   return { changed: true, version: v, files: entries.length };
 }
 
+/* ---------------- 备份：导出 / 导入 ----------------
+   导出节点、线路、用户、加速线路、出口代理、CF 优选 IP 和设置；不含事件日志、检测记录、每日流量明细。
+   登录密码、会话密钥、两步验证不导出也不导入：导入后仍用当前面板的密码登录。 */
+const BACKUP_TABLES = ["settings", "servers", "routes", "users", "landings", "relays", "cf_ips"];
+const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest"]);
+async function exportBackup(env) {
+  const tables = {};
+  for (const t of BACKUP_TABLES) {
+    let rows = (await env.DB.prepare(`SELECT * FROM ${t}`).all()).results;
+    if (t === "settings") rows = rows.filter((r) => !BACKUP_SKIP.has(r.k));
+    tables[t] = rows;
+  }
+  return { app: "nodepilot", version: PANEL_VERSION, schema: SCHEMA_V, at: now(), tables };
+}
+async function importBackup(env, b) {
+  if (!b || b.app !== "nodepilot" || typeof b.tables !== "object") throw new Error("不是 NodePilot 的备份文件");
+  if (!Array.isArray(b.tables.servers) || !Array.isArray(b.tables.users)) throw new Error("备份文件不完整");
+  const st = [];
+  const counts = {};
+  for (const t of BACKUP_TABLES) {
+    const cols = new Set((await env.DB.prepare(`PRAGMA table_info(${t})`).all()).results.map((c) => c.name));
+    let rows = Array.isArray(b.tables[t]) ? b.tables[t] : [];
+    if (t === "settings") rows = rows.filter((r) => r && typeof r.k === "string" && !BACKUP_SKIP.has(r.k));
+    st.push(t === "settings" ? env.DB.prepare(`DELETE FROM settings WHERE k NOT IN (${[...BACKUP_SKIP].map(() => "?").join(",")})`).bind(...BACKUP_SKIP)
+      : env.DB.prepare(`DELETE FROM ${t}`));
+    counts[t] = rows.length;
+    if (!rows.length) continue;
+    // 只导当前表结构里有的列（新旧版本备份都能导）；一条 INSERT 带多行，绑定参数不超过 100 个
+    const use = Object.keys(rows[0]).filter((c) => cols.has(c) && /^[a-z_]+$/.test(c));
+    const per = Math.max(1, Math.floor(100 / use.length));
+    for (let i = 0; i < rows.length; i += per) {
+      const part = rows.slice(i, i + per);
+      st.push(env.DB.prepare(`INSERT INTO ${t} (${use.join(",")}) VALUES ${part.map(() => `(${use.map(() => "?").join(",")})`).join(",")}`)
+        .bind(...part.flatMap((r) => use.map((c) => r[c] === undefined ? null : r[c]))));
+    }
+  }
+  st.push(env.DB.prepare("DELETE FROM checks"), env.DB.prepare("DELETE FROM traffic_daily"));   // 旧面板的检测记录和流量明细对不上新数据
+  st.push(env.DB.prepare("UPDATE servers SET version=version+1, applied_version=0"));   // 让每台 agent 重新拉一次配置
+  await env.DB.batch(st);   // 一个事务：要么全部导入，要么一点不改
+  return counts;
+}
+
 async function admin(req, env, url) {
   const p = url.pathname, m = req.method;
   if (m !== "GET" && req.headers.get("x-np") !== "1") return bad("bad request");
@@ -778,6 +820,19 @@ async function admin(req, env, url) {
     return r.ok ? json({ ok: true }) : bad(r.error);
   }
 
+  if (p === "/api/backup" && m === "GET") {
+    const d = await exportBackup(env);
+    const day = new Date(now() + 8 * 3600e3).toISOString().slice(0, 10);
+    await event(env, null, `导出了备份（${d.tables.servers.length} 个节点、${d.tables.users.length} 个用户）`);
+    return new Response(JSON.stringify(d, null, 1), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+      "content-disposition": `attachment; filename="nodepilot-backup-${day}.json"` } });
+  }
+  if (p === "/api/restore" && m === "POST") {
+    let counts;
+    try { counts = await importBackup(env, body); } catch (e) { return bad("导入失败：" + e.message); }
+    await event(env, null, `导入了备份：${counts.servers} 个节点、${counts.users} 个用户、${counts.relays || 0} 条加速线路、${counts.landings || 0} 个出口代理`, true);
+    return json({ ok: true, counts });
+  }
   if (p === "/api/update/check" && m === "POST") return json({ latest: await latestVersion(env, true) });
   if (p === "/api/update/config" && m === "POST") {
     if (body.clear) { await setSetting(env, "gh_token", null); await setSetting(env, "gh_repo", null); return json({ ok: true }); }

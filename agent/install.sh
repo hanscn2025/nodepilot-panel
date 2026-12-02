@@ -44,6 +44,17 @@ mv /opt/nodepilot/agent.py.new /opt/nodepilot/agent.py
 if [[ -n "${TOKEN:-}" ]]; then
   umask 077
   printf '{"panel": "%s", "token": "%s"}\n' "$PANEL" "$TOKEN" > /etc/nodepilot/agent.json
+elif [[ -f /etc/nodepilot/agent.json ]]; then
+  # 升级时顺便改成这次给的面板地址（面板换域名后，在 VPS 上跑一次升级命令即可）
+  python3 - "$PANEL" <<'PY'
+import json, sys
+p = "/etc/nodepilot/agent.json"
+c = json.load(open(p))
+if c.get("panel") != sys.argv[1]:
+    c["panel"] = sys.argv[1]
+    json.dump(c, open(p, "w"))
+    print("面板地址已改为", sys.argv[1])
+PY
 fi
 
 cat > /etc/systemd/system/nodepilot-xray.service <<'EOF'

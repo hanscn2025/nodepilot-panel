@@ -917,7 +917,9 @@ const SET_TABS = {
   integrations: ["集成", "plug"],
   appearance: ["外观", "auto"],
   update: ["更新", "up"],
+  backup: ["备份", "save"],
 };
+SVG.save = "M12 3v12M7 10l5 5 5-5M5 21h14";
 SVG.up = "M12 19V5M5 12l7-7 7 7";
 SVG.lock = "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4";
 SVG.bell = "M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0";
@@ -928,7 +930,7 @@ try { SET_TAB = localStorage.getItem("np.settab") || "security"; } catch (e) {}
 function pageSettings() {
   if (!SET_TABS[SET_TAB]) SET_TAB = "security";
   const pick = (k) => { SET_TAB = k; try { localStorage.setItem("np.settab", k); } catch (e) {} render(true); };
-  const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance, update: setUpdate }[SET_TAB]();
+  const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance, update: setUpdate, backup: setBackup }[SET_TAB]();
   setTimeout(() => document.querySelector(".tab.on")?.scrollIntoView({ inline: "nearest", block: "nearest" }), 0);   // 窄屏时当前分类可能在标签栏外
   return h("div", {},
     h("nav", { class: "tabs", "aria-label": "设置分类" }, Object.entries(SET_TABS).map(([k, [t, i]]) =>
@@ -1019,6 +1021,41 @@ function setUpdate() {
     h("div", { style: "margin-top:12px" }, autoRow),
     old.length > 1 && h("div", { class: "acts" }, btn("全部升级", act(async () => { for (const x of old.filter((y) => !agentManual(y))) await api("POST", `/api/servers/${x.id}/action`, { action: "upgrade" }); toast("已通知，约 1 分钟内完成"); await refresh(); }), V.upstream ? "" : "pri")));
   return h("div", { class: "sgrid" }, panelCard, agentCard);
+}
+
+function setBackup() {
+  setHead("换 Cloudflare 账号或重新部署时用");
+  const file = h("input", { type: "file", accept: ".json,application/json", style: "display:none" });
+  const fname = h("span", { class: "mute sm" }, "未选择文件");
+  file.addEventListener("change", () => { fname.textContent = file.files[0]?.name || "未选择文件"; });
+  const download = act(async () => {
+    const r = await fetch("/api/backup", { headers: { "x-np": "1" } });
+    if (!r.ok) throw new Error("导出失败");
+    const name = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "nodepilot-backup.json";
+    const a = h("a", { href: URL.createObjectURL(await r.blob()), download: name });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast("已导出");
+  });
+  const restore = () => {
+    const f = file.files[0];
+    if (!f) return toast("先选择备份文件");
+    confirmDlg("导入备份", `用「${f.name}」覆盖当前面板的全部节点、用户、加速线路、出口代理和设置。当前的登录密码和两步验证不变。此操作不能撤销。`, "导入", async () => {
+      let data;
+      try { data = JSON.parse(await f.text()); } catch (e) { throw new Error("文件不是有效的 JSON"); }
+      const d = await api("POST", "/api/restore", data);
+      file.value = ""; fname.textContent = "未选择文件"; await refresh(); render(true);
+      toast(`已导入 ${d.counts.servers} 个节点、${d.counts.users} 个用户`);
+    });
+  };
+  return h("div", { class: "sgrid" },
+    scard("导出", null,
+      h("div", { class: "mute sm" }, "包含节点、用户、加速线路、出口代理、CF 优选 IP 和设置（含 Telegram、Cloudflare 等令牌和各线路密钥），不含登录密码、事件日志和流量明细。文件请妥善保管。"),
+      h("div", { class: "acts" }, btn("导出备份", download, "pri"))),
+    scard("导入", null,
+      h("div", { class: "mute sm" }, "用备份覆盖当前面板。新面板沿用原来的域名时，各节点会自动连上；换了域名，需要在每台 VPS 上运行一次升级命令（Agent 会改连新地址）。"),
+      h("div", { class: "field" }, h("span", {}, "备份文件"),
+        h("div", { class: "row", style: "flex-wrap:nowrap" }, btn("选择文件", () => file.click(), "sm"), fname, file)),
+      h("div", { class: "acts" }, btn("导入", restore, "danger"))));
 }
 
 function setIntegrations() {
