@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.19.0";
+const PANEL_VERSION = "0.20.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -393,7 +393,7 @@ async function state(env) {
     });
     s.relay_for = rels.filter((x) => x.via_id === s.id).map((x) => ({ id: x.id, name: x.name, port: x.port, to: servers.find((y) => y.id === x.server_id)?.name || "" }));
     s.cf_ips = ips.filter((x) => x.server_id === s.id);
-    s.checks = (await env.DB.prepare("SELECT at,verdict,detail FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 10").bind(s.id).all())
+    s.checks = (await env.DB.prepare("SELECT at,verdict,detail FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 24").bind(s.id).all())
       .results.map((c) => ({ ...c, detail: JSON.parse(c.detail) }));
     s.actions = JSON.parse(s.actions);
     s.alerts = JSON.parse(s.alerts || "{}");
@@ -409,9 +409,21 @@ async function state(env) {
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
     ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")) };
-  // 最近 30 天每天的总流量（北京时间），概览趋势图用
-  const since = new Date(now() + 8 * 3600e3 - 29 * 864e5).toISOString().slice(0, 10);
-  const trend = (await env.DB.prepare("SELECT day, SUM(up+down) AS bytes FROM traffic_daily WHERE day>=? GROUP BY day ORDER BY day").bind(since).all()).results;
+  // 最近 30 天的流量明细（北京时间）：总趋势、每个节点每天、每个用户近 7 天、本月
+  const dayAgo = (n) => new Date(now() + 8 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
+  const since = dayAgo(29), week = dayAgo(6), month = today().slice(0, 8) + "01";
+  const rows = (await env.DB.prepare("SELECT day, server_id, user_id, up+down AS b FROM traffic_daily WHERE day>=?").bind(since).all()).results;
+  const byDay = {};
+  for (const r of rows) byDay[r.day] = (byDay[r.day] || 0) + r.b;
+  const trend = Object.keys(byDay).sort().map((day) => ({ day, bytes: byDay[day] }));
+  for (const s of servers) {
+    const mine = rows.filter((r) => r.server_id === s.id), d = {};
+    for (const r of mine) d[r.day] = (d[r.day] || 0) + r.b;
+    s.days = d;
+    s.month = mine.filter((r) => r.day >= month).reduce((a, r) => a + r.b, 0);
+    s.month_users = new Set(mine.filter((r) => r.day >= month && r.user_id > 0 && r.b > 0).map((r) => r.user_id)).size;
+  }
+  for (const u of users) u.week = rows.filter((r) => r.user_id === u.id && r.day >= week).reduce((a, r) => a + r.b, 0);
   return { servers, users, events, tg, cfToken, gpToken, twofa, ver, trend, now: now() };
 }
 
@@ -741,10 +753,10 @@ async function admin(req, env, url) {
   if (p === "/api/users" && m === "POST") {
     const name = String(body.name || "").trim().slice(0, 40);
     if (!name) return bad("请填写名称");
-    await env.DB.prepare("INSERT INTO users (name, uuid, sub_token, created_at) VALUES (?,?,?,?)")
+    const ins = await env.DB.prepare("INSERT INTO users (name, uuid, sub_token, created_at) VALUES (?,?,?,?)")
       .bind(name, crypto.randomUUID(), rand(24), now()).run();
     await bumpAll(env);
-    return json({ ok: true });
+    return json({ ok: true, id: ins.meta.last_row_id });
   }
   if ((r = p.match(/^\/api\/users\/(\d+)$/))) {
     const id = +r[1];

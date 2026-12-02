@@ -222,6 +222,20 @@ test("Globalping：令牌随心跳下发，额度状态显示在节点上", asyn
   assert.equal((await api("POST", "/api/settings/globalping", { clear: true })).status, 200);
 });
 
+test("概览和详情页的数据：新建用户返回编号，流量趋势按天汇总", async () => {
+  const r = await api("POST", "/api/users", { name: "趋势测试" });
+  assert.ok(r.data.id > 0, "新建用户后要能直接进入详情页");
+  const st = await state();
+  assert.ok(Array.isArray(st.trend));
+  const s = st.servers[0];
+  assert.equal(typeof s.days, "object");
+  assert.ok(s.month >= 0 && s.month_users >= 0);
+  assert.ok(st.users.every((u) => typeof u.week === "number"));
+  const today = st.trend.at(-1);
+  if (today) assert.equal(today.bytes, Object.values(st.servers).reduce((a, x) => a + (x.days[today.day] || 0), 0), "总趋势等于各节点之和");
+  await api("DELETE", `/api/users/${r.data.id}`);
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");
