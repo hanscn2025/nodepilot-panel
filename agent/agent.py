@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -351,20 +351,13 @@ def build(cfg, state):
                                    "wsSettings": {"path": r["params"]["path"]}},
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
             })
-        elif r["kind"] == "socks":
-            # SOCKS5 落地（给中转机用）：用户名密码认证；allow 非空时只放行这些来源 IP，其余连上也会被路由丢弃
-            p = r["params"]
-            tag = f"socks-{rid}"
-            st = {"auth": "password", "accounts": [{"user": p["user"], "pass": p["pass"]}], "udp": True}
-            if state.get("public_ip"):
-                st["ip"] = state["public_ip"]          # UDP 转发回包要用公网 IP
-            inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": r["port"], "protocol": "socks", "settings": st,
+        elif r["kind"] == "ss":
+            # Shadowsocks 2022 入站：给机场节点 / 中转机做链式代理的落地。全程加密，密钥不在网络上传，不需要来源白名单
+            tag = f"ss-{rid}"
+            inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": r["port"], "protocol": "shadowsocks",
+                             "settings": {"method": r["params"]["method"], "password": r["params"]["key"], "network": "tcp,udp"},
                              "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}})
-            if p.get("allow"):
-                extra_rules += [{"type": "field", "inboundTag": [tag], "source": p["allow"], "outboundTag": "direct"},
-                                {"type": "field", "inboundTag": [tag], "outboundTag": "block"}]
-            else:
-                extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
+            extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
         elif r["kind"] == "hy2":
             sni = r["params"].get("sni") or "www.bing.com"
             state["keys"][rid] = {"pin": ensure_hy2_cert(sni), "sni": sni}
@@ -425,6 +418,7 @@ def apply(cfg, state):
     if not xray_running():
         raise RuntimeError("xray 启动失败：" + sh("journalctl", "-u", XRAY_UNIT, "-n", "5", "--no-pager").stdout[-300:])
     open_firewall([(r["port"], "udp" if r["kind"] == "hy2" else "tcp") for r in cfg["routes"]] +
+                  [(r["port"], "udp") for r in cfg["routes"] if r["kind"] == "ss"] +
                   [(int(x["port"]), "tcp") for x in cfg.get("relays_in") or []])
     state["applied_version"] = cfg["version"]
     state["last_cfg"] = cfg
@@ -477,10 +471,10 @@ def do_traffic(panel, token):
     if r.returncode == 0 and r.stdout.strip():
         for st in json.loads(r.stdout).get("stat", []):
             m = (re.fullmatch(r"user>>>u(\d+)(?:-l\d+)?>>>traffic>>>(uplink|downlink)", st.get("name", ""))
-                 or re.fullmatch(r"inbound>>>(?:socks|relay)-\d+>>>traffic>>>(uplink|downlink)()", st.get("name", "")))
+                 or re.fullmatch(r"inbound>>>(?:ss|relay)-\d+>>>traffic>>>(uplink|downlink)()", st.get("name", "")))
             if m and st.get("value"):
                 if m.re.pattern.startswith("inbound"):
-                    key, direction = "0", m.group(1)      # SOCKS5 落地没有用户，记到服务器（uid 0）
+                    key, direction = "0", m.group(1)      # SS 入站和端口转发没有用户，记到节点（uid 0）
                 else:
                     key, direction = m.group(1), m.group(2)
                 d = PENDING.setdefault(key, {"up": 0, "down": 0})

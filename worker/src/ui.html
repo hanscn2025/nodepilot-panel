@@ -387,7 +387,7 @@ const PROTO = {
   hy2: ["Hysteria2", "直连 · UDP", "高峰期备用"],
   cf: ["VLESS XHTTP", "CDN", "IP 受限时使用"],
   cfws: ["VLESS WebSocket", "CDN", "IP 受限时使用（Clash / sing-box）"],
-  socks: ["SOCKS5 入站", "中转", "供中转服务器使用，不进订阅"],
+  ss: ["Shadowsocks 入站", "链式落地", "给机场节点或中转机做链式代理用，不进订阅"],
 };
 const online = (s) => s.last_seen && S.now - s.last_seen < 120000;
 const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
@@ -525,12 +525,12 @@ function pageNodes() {
 function nodeCard(s) {
   const [stT, stC] = nodeSt(s);
   const R = (k) => s.routes.find((r) => r.kind === k);
-  const re = R("reality"), sk = R("socks"), cf = R("cf");
+  const re = R("reality"), ss = R("ss"), cf = R("cf");
   const synced = s.applied_version === s.version, last = s.checks[0];
   const ips = s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean).map((ip) => ({ ip })) : s.cf_ips;
   const isNew = s.status === "new";
   const actn = (a, msg) => act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: a }); toast(msg); });
-  const order = ["reality", "hy2", "cf", "cfws", "socks"];
+  const order = ["reality", "hy2", "cf", "cfws", "ss"];
   const routes = [...s.routes].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   const row = (k, v, vcls) => h("div", { class: "li" }, h("span", { class: "k" }, k), h("span", { class: "v " + (vcls || "") }, v));
   let chk = "未检测", chkC = "";
@@ -558,7 +558,7 @@ function nodeCard(s) {
         !!re?.enabled && ["Reality 目标站", () => targetDialog(s)],
         ["中转入口", () => relayDialog(s)],
         ["出口代理", () => landDialog(s)],
-        !!sk?.enabled && ["SOCKS5 入站信息", () => socksDialog(s, sk)],
+        !!ss?.enabled && ["Shadowsocks 入站", () => ssDialog(s, ss)],
         "-",
         ["重置接入令牌", () => confirmDlg("重置接入令牌", "旧令牌立即失效，需要在 VPS 上重新运行安装命令。", "重置", async () => { const d = await api("POST", `/api/servers/${s.id}/action`, { action: "reset_token" }); setTimeout(() => showInstall(d.token, true), 0); })],
         ["删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？VPS 上的 agent 将停止同步，Xray 保留最后的配置。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); }), "danger"],
@@ -582,7 +582,6 @@ function nodeCard(s) {
             !r.enabled || r.info.ok == null ? "" : r.info.ok ? "c-ok" : "c-bad")),
           s.landings.map((l) => row("出口 · " + l.name, !l.enabled ? "已停用" : l.info.ok == null ? "检测中" : l.info.ok ? `${l.info.ms} ms` : (l.info.err || "不可用"),
             !l.enabled || l.info.ok == null ? "" : l.info.ok ? msCls(l.info.ms) === "c-bad" ? "c-warn" : "c-ok" : "c-bad")),
-          !!sk?.enabled && row("SOCKS5 白名单", (sk.params.allow || []).length ? `${sk.params.allow.length} 条` : "未设置", (sk.params.allow || []).length ? "" : "c-warn"),
           row("今日 / 累计流量", `${fmtBytes(s.today)} / ${fmtBytes(s.up + s.down)}`)),
         h("section", {}, h("div", { class: "sec-t" }, s.custom_ips ? "CF 优选 IP · 手动" : "CF 优选 IP"),
           ips.length ? ips.slice(0, 5).map((x) => h("div", { class: "li mono" }, h("span", { class: "k mono" }, x.ip), x.ms ? h("span", { class: "v mono " + msCls(x.ms) }, `${x.ms} ms`) : null))
@@ -708,16 +707,23 @@ function editServer(s) {
     }, "pri"]]);
 }
 
-function socksDialog(s, sk) {
-  const p = sk.params, ip = s.public_ip || "VPS IP";
-  const plain = `${ip}:${sk.port}:${p.user}:${p.pass}`, link = `socks5://${p.user}:${p.pass}@${ip}:${sk.port}`;
+function ssDialog(s, ss) {
+  const p = ss.params, ip = s.public_ip || "VPS IP", name = `${s.name}-SS`;
+  const link = `ss://${p.method}:${encodeURIComponent(p.key)}@${ip}:${ss.port}#${encodeURIComponent(name)}`;
+  const clash = [`- name: ${name}`, `  type: ss`, `  server: ${ip}`, `  port: ${ss.port}`, `  cipher: ${p.method}`,
+    `  password: "${p.key}"`, `  udp: true`, `  dialer-proxy: 机场节点名   # 换成机场节点名`].join("\n");
   const kv = (k, v) => [h("span", { class: "k" }, k), h("span", { class: "mono", style: "word-break:break-all" }, v), h("button", { class: "btn icon sm ghost", "aria-label": "复制", onclick: () => copy(v) }, ic("copy"))];
-  const allow = h("textarea", { rows: 3, placeholder: "每行一个 IP 或网段，如 1.2.3.0/24" }, (p.allow || []).join("\n"));
-  dialog("SOCKS5 入站", h("div", {},
-    h("div", { class: "kvl" }, kv("地址", ip), kv("端口", String(sk.port)), kv("用户名", p.user), kv("密码", p.pass), kv("单行格式", plain), kv("链接", link)),
-    field("来源 IP 白名单", allow, "留空则仅凭密码认证")),
-    [["关闭"], ["保存白名单", async () => { await api("PATCH", `/api/routes/${sk.id}`, { allow: allow.value }); await refresh(); toast("已保存，约 30 秒生效"); }, "pri"]],
-    [["重置密码", async () => { await api("PATCH", `/api/routes/${sk.id}`, { reset_pass: true }); await refresh(); toast("密码已重置，请同步更新中转服务器"); }, "danger"]]);
+  const qr = h("div", { class: "qr" });
+  dialog("Shadowsocks 入站", h("div", {},
+    h("p", { class: "mute sm", style: "margin:14px 0 0" }, "在客户端里把它设为机场节点的下一跳（链式代理），出口就是本节点的 IP。"),
+    h("div", { class: "kvl" }, kv("地址", ip), kv("端口", String(ss.port)), kv("加密方式", p.method), kv("密钥", p.key), kv("链接", link)),
+    h("div", { class: "sec-t", style: "margin-top:18px" }, "Clash Meta / mihomo"),
+    h("pre", { class: "code mono", style: "white-space:pre;overflow-x:auto;word-break:normal;margin:8px 0 0;font-size:12.5px" }, clash),
+    h("div", { style: "display:flex;justify-content:center;margin-top:14px" }, qr)),
+    [["关闭"], ["复制 Clash 配置", () => { copy(clash); return false; }, "pri"]],
+    [["重置密钥", () => { setTimeout(() => confirmDlg("重置密钥", "客户端里现有的 Shadowsocks 配置会立即失效，需要换成新密钥。", "重置",
+      async () => { await api("PATCH", `/api/routes/${ss.id}`, { reset_key: true }); await refresh(); toast("已重置，约 30 秒生效"); }), 0); }, "danger"]]);
+  new QRCode(qr, { text: link, width: 168, height: 168 });
 }
 
 function landDialog(s) {

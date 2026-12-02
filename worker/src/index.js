@@ -15,6 +15,8 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
   "173.245.48.0/20", "141.101.64.0/18", "108.162.192.0/18"];
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
+const SS_METHOD = "2022-blake3-aes-128-gcm";
+const ssKey = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));  // 2022 系列要求 16 字节密钥的 base64
 const SESSION_TTL = 7 * 24 * 3600 * 1000;
 const enc = new TextEncoder();
 
@@ -531,19 +533,14 @@ async function admin(req, env, url) {
   if ((r = p.match(/^\/api\/routes\/(\d+)$/)) && m === "PATCH") {
     const rt = await env.DB.prepare("SELECT * FROM routes WHERE id=?").bind(+r[1]).first();
     if (!rt) return bad("没有这条线路", 404);
-    if (rt.kind === "socks" && (body.allow != null || body.reset_pass)) {
+    if (rt.kind === "ss" && body.reset_key) {
       const p = JSON.parse(rt.params);
-      if (body.allow != null) {
-        const list = [...new Set(String(body.allow).match(/\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?/g) || [])]
-          .filter((x) => ip4.test(x.split("/")[0]) && (!x.includes("/") || +x.split("/")[1] <= 32)).slice(0, 20);
-        p.allow = list;
-      }
-      if (body.reset_pass) p.pass = rand(18);
+      p.key = ssKey();
       await env.DB.batch([
         env.DB.prepare("UPDATE routes SET params=? WHERE id=?").bind(JSON.stringify(p), rt.id),
         env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
       ]);
-      await event(env, rt.server_id, body.reset_pass ? "SOCKS5 入站已重置密码（中转机需要改成新密码）" : `SOCKS5 入站白名单：${p.allow.join("、") || "（空，只靠密码）"}`);
+      await event(env, rt.server_id, "Shadowsocks 入站已重置密钥（客户端里的旧配置失效）");
     }
     const on = body.enabled == null ? rt.enabled : body.enabled ? 1 : 0;
     if (on !== rt.enabled) {
@@ -551,7 +548,7 @@ async function admin(req, env, url) {
         env.DB.prepare("UPDATE routes SET enabled=? WHERE id=?").bind(on, rt.id),
         env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
       ]);
-      const label = { reality: "VLESS Reality", hy2: "Hysteria2", cf: "VLESS XHTTP", cfws: "VLESS WebSocket", socks: "SOCKS5 入站" }[rt.kind] || rt.kind;
+      const label = { reality: "VLESS Reality", hy2: "Hysteria2", cf: "VLESS XHTTP", cfws: "VLESS WebSocket", ss: "Shadowsocks 入站" }[rt.kind] || rt.kind;
       if (rt.kind === "reality") await bumpVias(env, rt.server_id);
       await event(env, rt.server_id, `${on ? "打开" : "关闭"}了 ${label} 线路`);
     }
@@ -746,12 +743,15 @@ async function ensureRoutes(env, s, busy) {
     // Hy2（UDP/QUIC）比 Reality 更容易被识别，默认关闭，需要时在面板里打开
     add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)").bind(s.id, "hy2", port, JSON.stringify({ sni: "www.bing.com" })));
   }
-  if (!routes.some((r) => r.kind === "socks")) {
-    // SOCKS5 落地：给中转机用（明文协议，不进订阅）。默认关闭；allow 为空时只靠密码，填了就只放行这些来源 IP
+  // Shadowsocks 2022 入站：给机场节点 / 中转机做链式代理的落地（加密，不靠白名单）。不进订阅，默认关闭
+  // 旧版的 SOCKS5 入站（明文）直接改成 SS，沿用端口，保持关闭
+  const oldSocks = routes.find((r) => r.kind === "socks");
+  const ssParams = () => JSON.stringify({ method: SS_METHOD, key: ssKey() });
+  if (oldSocks) add.push(env.DB.prepare("UPDATE routes SET kind='ss', params=?, enabled=0 WHERE id=?").bind(ssParams(), oldSocks.id));
+  else if (!routes.some((r) => r.kind === "ss")) {
     let port; do { port = randInt(20000, 60000); } while (busy.has(port));
     busy.add(port);
-    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)")
-      .bind(s.id, "socks", port, JSON.stringify({ user: "np" + randHex(4), pass: rand(18), allow: [] })));
+    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)").bind(s.id, "ss", port, ssParams()));
   }
   if (add.length) {
     add.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(s.id));
