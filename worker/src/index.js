@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.18.0";
+const PANEL_VERSION = "0.18.1";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -1228,13 +1228,13 @@ async function nodeList(env, u) {
       // 优先级：服务器手填的 > agent 用国内探针测出的
       let ips = s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean) : [];
       if (!ips.length) ips = (await env.DB.prepare("SELECT ip FROM cf_ips WHERE server_id=? ORDER BY rank LIMIT 5").bind(s.id).all()).results.map((x) => x.ip);
-      const addrs = [...ips.slice(0, 5).map((ip, i) => [ip, `${s.name}-CF优选${i + 1}`]), [s.cf_host, `${s.name}-CF`]];
+      const addrs = [...ips.slice(0, 5).map((ip, i) => [ip, `${s.name}-Cloudflare优选${i + 1}`]), [s.cf_host, `${s.name}-Cloudflare`]];
       for (const [addr, name] of addrs) {
         if (cf) viaCf.push({ t: "xhttp", name, server: addr, port: cf.port, uuid: u.uuid, host: s.cf_host, path: JSON.parse(cf.params).path });
         if (ws) viaCf.push({ t: "ws", name, server: addr, port: ws.port, uuid: u.uuid, host: s.cf_host, path: JSON.parse(ws.params).path });
       }
     }
-    // 落地节点：每个落地一个节点（名字就是落地名）。平时走直连 Reality 入口，IP 被墙时改走最快的 CF 入口；
+    // 落地节点：每个落地一个节点（名字就是落地名）。平时走直连 Reality 入口，IP 受限时改走最快的 Cloudflare 入口；
     // 用派生 UUID，xray 按 UUID 把流量转到对应落地
     // 中转入口：和直连同一套 Reality 参数，只是地址换成中转入口；IP 受限时中转照样能用
     const rels = (await env.DB.prepare("SELECT r.*, v.public_ip AS vip FROM relays r LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 ORDER BY r.id").bind(s.id).all()).results.filter((r) => relayFor(r, u.id));

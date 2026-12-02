@@ -114,7 +114,7 @@ test("agent 上报 Reality 公钥后，订阅能生成节点", async () => {
   assert.match(real, /pbk=PBKtestPublicKey123/); assert.match(real, /sni=www\.microsoft\.com/); assert.match(real, /flow=xtls-rprx-vision/);
   const n = names(v.data);
   assert.equal(n[0], "洛杉矶-直连", "直连排第一");
-  assert.ok(n.includes("洛杉矶-CF优选1") && n.includes("洛杉矶-CF"));
+  assert.ok(n.includes("洛杉矶-Cloudflare优选1") && n.includes("洛杉矶-Cloudflare"));
   assert.ok(!ls.some((l) => l.includes("@8.8.8.8:")), "不是 Cloudflare 的 IP 不能进订阅");
   assert.match(v.headers.get("subscription-userinfo"), /upload=0; download=0/);
 
@@ -141,7 +141,7 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
     { port: 22, cn_ok: cn, cn_tot: 10, in_ok: 8, in_tot: 8 }, { port, cn_ok: cn, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
   assert.equal((await check(0)).data.verdict, "ip_blocked");
   let n = names((await sub(user.sub_token, "v2ray")).data);
-  assert.ok(!n.includes("洛杉矶-直连") && n[0].startsWith("洛杉矶-CF"), "受限时没有直连，CDN 在前");
+  assert.ok(!n.includes("洛杉矶-直连") && n[0].startsWith("洛杉矶-Cloudflare"), "受限时没有直连，CDN 在前");
   await check(10);
   assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("洛杉矶-直连"), "一次正常还不恢复");
   await check(10);
