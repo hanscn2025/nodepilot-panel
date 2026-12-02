@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -20,12 +20,13 @@ XRAY_CONF_NEW = f"{STATE_DIR}/xray.new.json"   # 扩展名必须是 .json，xray
 CERT, KEY = f"{STATE_DIR}/cf.crt", f"{STATE_DIR}/cf.key"
 HY_CERT, HY_KEY = f"{STATE_DIR}/hy2.crt", f"{STATE_DIR}/hy2.key"
 API_PORT = 10885                      # xray 统计接口，只监听 127.0.0.1
-TRAFFIC_EVERY = 60
+TRAFFIC_EVERY = 5 * 60              # 流量每分钟从 xray 读一次、攒在本地，每 5 分钟报一次面板（省 Cloudflare 免费额度）
+TRAFFIC_FILE = "/var/lib/nodepilot/traffic.json"   # 还没报的流量，agent 重启也不丢
 XRAY_UNIT = "nodepilot-xray"
 XRAY_USER = "np-xray"           # xray 用这个低权限用户运行（install.sh 创建），只能读它需要的配置和证书
 UA = f"nodepilot-agent/{VERSION}"
 
-HELLO_EVERY = 30
+HELLO_EVERY = 60                 # 心跳间隔：面板改配置后最多 1 分钟生效
 CHECK_EVERY = 60 * 60
 OPT_EVERY = 60 * 60          # 每小时测一小批 CF IP（Globalping 免费额度有限）
 OPT_NEW = 7
@@ -413,6 +414,8 @@ def apply(cfg, state):
     if t.returncode:
         raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])
     os.replace(XRAY_CONF_NEW, XRAY_CONF)
+    if xray_running():
+        collect_traffic()                   # 重启会清零 xray 的计数，先把没读的流量收走
     sh("systemctl", "restart", XRAY_UNIT, check=True)
     time.sleep(2)
     if not xray_running():
@@ -473,28 +476,45 @@ def upgrade(panel):
 
 
 # ---------------- 流量统计 ----------------
-PENDING = {}
+def load_pending():
+    try:
+        return {k: {"up": int(v["up"]), "down": int(v["down"])} for k, v in json.load(open(TRAFFIC_FILE)).items()}
+    except Exception:
+        return {}
 
 
-def do_traffic(panel, token):
+PENDING = load_pending()
+
+
+def collect_traffic():
+    """从 xray 读出并清零计数，累加到本地（每分钟一次；重启 xray 前也读一次）"""
     r = sh(XRAY, "api", "statsquery", f"--server=127.0.0.1:{API_PORT}", "-reset")
-    if r.returncode == 0 and r.stdout.strip():
-        for st in json.loads(r.stdout).get("stat", []):
-            m = (re.fullmatch(r"user>>>u(\d+)(?:-l\d+)?>>>traffic>>>(uplink|downlink)", st.get("name", ""))
-                 or re.fullmatch(r"inbound>>>(?:ss|relay)-\d+>>>traffic>>>(uplink|downlink)()", st.get("name", "")))
-            if m and st.get("value"):
-                if m.re.pattern.startswith("inbound"):
-                    key, direction = "0", m.group(1)      # SS 入站和端口转发没有用户，记到节点（uid 0）
-                else:
-                    key, direction = m.group(1), m.group(2)
-                d = PENDING.setdefault(key, {"up": 0, "down": 0})
-                d["up" if direction == "uplink" else "down"] += int(st["value"])
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    got = False
+    for st in json.loads(r.stdout).get("stat", []):
+        m = (re.fullmatch(r"user>>>u(\d+)(?:-l\d+)?>>>traffic>>>(uplink|downlink)", st.get("name", ""))
+             or re.fullmatch(r"inbound>>>(?:ss|relay)-\d+>>>traffic>>>(uplink|downlink)()", st.get("name", "")))
+        if m and st.get("value"):
+            if m.re.pattern.startswith("inbound"):
+                key, direction = "0", m.group(1)      # SS 入站和端口转发没有用户，记到节点（uid 0）
+            else:
+                key, direction = m.group(1), m.group(2)
+            d = PENDING.setdefault(key, {"up": 0, "down": 0})
+            d["up" if direction == "uplink" else "down"] += int(st["value"])
+            got = True
+    if got:
+        save(TRAFFIC_FILE, PENDING)
+
+
+def report_traffic(panel, token):
     if not PENDING:
         return
     items = [{"uid": int(k), **v} for k, v in PENDING.items()]
     st, _ = http("POST", panel + "/api/agent/traffic", {"items": items}, {"authorization": "Bearer " + token})
     if st == 200:
         PENDING.clear()          # 上报失败就留着，下次一起报
+        save(TRAFFIC_FILE, PENDING)
 
 
 # ---------------- SOCKS5 落地检测 ----------------
@@ -857,9 +877,11 @@ def main():
             if time.time() >= next_scan and os.path.exists(XRAY) and state.get("last_cfg"):
                 next_scan = time.time() + SCAN_EVERY
                 scan_targets(state); save(STATE, state)
-            if time.time() >= next_traffic and xray_running():
+            if xray_running():
+                collect_traffic()
+            if time.time() >= next_traffic:
                 next_traffic = time.time() + TRAFFIC_EVERY
-                do_traffic(panel, token)
+                report_traffic(panel, token)
             if time.time() >= next_check:
                 next_check = time.time() + CHECK_EVERY
                 do_check(panel, token, state, ip)

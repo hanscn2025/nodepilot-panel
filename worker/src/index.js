@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.14.0";
+const PANEL_VERSION = "0.15.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -930,8 +930,8 @@ async function agentHello(req, env, s) {
     .bind(now(), pub, String(b.agent_version || ""), String(b.xray_version || ""), b.xray_running ? 1 : 0,
       +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), s.id).run();
   if (b.targets && typeof b.targets === "object") {
-    const t = JSON.stringify(b.targets);
-    if (t.length < 8000) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
+    const t = JSON.stringify(b.targets);   // agent 每次心跳都带，只有变了才写库（省 D1 写入额度）
+    if (t.length < 8000 && t !== s.target_info) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
   }
   await ensureRoutes(env, s, busy);
   if (ipChanged) await onIpChange(env, s, s.public_ip, pub);
