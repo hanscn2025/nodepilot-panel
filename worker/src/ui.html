@@ -343,6 +343,15 @@ select{appearance:auto}
 .notes{margin:6px 0 0;padding-left:18px;color:var(--fg2);font-size:13.5px;line-height:1.7}
 .upd-cfg{border-left:1px solid var(--line);padding-left:28px}
 @media (max-width:1100px){.upd{grid-template-columns:minmax(0,1fr)}.upd-cfg{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:16px}}
+.xbar{display:flex;align-items:center;gap:10px;padding:12px 16px;margin-bottom:16px;flex-wrap:wrap}
+.xver{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 6px 0 8px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--fg);cursor:pointer;font:inherit}
+.xver:hover{border-color:var(--ctl-h)}.xver svg{width:13px;height:13px;color:var(--mute)}
+.vlist{display:flex;flex-direction:column;gap:6px;margin-top:14px;max-height:360px;overflow:auto}
+.vrow{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--fg);font:inherit;text-align:left;cursor:pointer}
+.vrow:hover:not(:disabled){border-color:var(--ctl-h)}.vrow.on{border-color:var(--strong);box-shadow:0 0 0 1px var(--strong)}.vrow:disabled{cursor:default;background:var(--hover)}
+.vrow .radio{width:16px;height:16px;border-radius:50%;border:1px solid var(--ctl);flex:none;position:relative}
+.vrow.on .radio{border-color:var(--strong)}.vrow.on .radio:after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--strong)}
+.vrow.cur .radio{border-color:var(--ok)}.vrow.cur .radio:after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--ok)}
 </style>
 </head>
 <body>
@@ -696,7 +705,8 @@ function attention() {
       const via = allRelays().filter((r) => r.via_id === s.id).length;
       A("bad", `${s.name} 已离线 ${dur(S.now - s.last_seen)}`, `Agent 停止上报心跳，通常是 VPS 关机或网络中断。${via ? `经它中转的 ${via} 条加速线路同时不可用。` : ""}`, "查看节点", node, "power"); continue;
     }
-    if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
+    if (!s.xray_running && s.xray_stopped) A("info", `${s.name} 的 Xray 已手动停止`, "这个节点的线路暂时不可用，启动后恢复。", "启动", xrayAct(s, "start_xray", "已通知，约 1 分钟内启动"), "play");
+    else if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
     if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
       act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，约 1 分钟内识别新 IP"); }), "shield");
     if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node, "alert");
@@ -859,12 +869,12 @@ function pageNode(s, tab) {
   setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", s.agent_version && `Agent ${s.agent_version}`, s.xray_version && `Xray ${s.xray_version}`, !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
     !isNew && btn("封锁检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果")),
     !isNew && menu([["重新优选 Cloudflare IP", nodeAct(s, "optimize", "已安排，几分钟内更新")],
-      ["Xray 内核（切换版本 / 重启）", () => xrayDialog(s)],
+      ["切换 Xray 版本", () => xrayDialog(s)],
       ["更换直连端口", () => confirmDlg("更换直连端口", "直连线路改用随机新端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); })]]));
   const nRel = s.relays.length + s.landings.length;
   const tabs = [["overview", "概况"], ["lines", "线路", s.routes.filter((r) => PROTO[r.kind] && r.enabled).length], ["relay", "加速与出口", nRel || null], ["activity", "活动"], ["settings", "设置"]];
   const body = isNew && tab !== "settings" ? nodePending(s) : ({ overview: nodeOverview, lines: nodeLines, relay: nodeRelay, activity: nodeActivity, settings: nodeSettings }[tab] || nodeOverview)(s);
-  return h("div", {}, subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)), nodeBanners(s), body);
+  return h("div", {}, xrayBar(s), subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)), nodeBanners(s), body);
 }
 function nodeBanners(s) {
   const out = [];
@@ -1431,23 +1441,48 @@ function upgradeAgent(s) {
 // 版本号里的 v 前缀去掉再比
 const xrayOld = (s) => !!S.ver.xray && !!s.xray_version && verLt(s.xray_version.replace(/^v/, ""), S.ver.xray);
 const canSwitch = (s) => !!s.agent_version && !verLt(s.agent_version, S.ver.xraySwitchMin || "0.19.0");
-const restartXray = (s) => act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "restart_xray" }); toast("已通知，约 1 分钟内重启"); await refresh(); });
-// Xray 内核：选版本切换（可升级也可降级），切换后自动重启；也可只重启
+SVG.stop = "M6 6h12v12H6z";
+SVG.play = "M7 4v16l13-8z";
+const xrayAct = (s, action, msg, extra) => act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action, ...(extra || {}) }); toast(msg); await refresh(); });
+// Xray 内核状态栏（节点详情顶部）：状态 · 版本（点击切换）· 重启 · 停止/启动
+function xrayBar(s) {
+  if (s.status === "new" || !s.xray_version) return null;
+  const run = online(s) && s.xray_running, stopped = !!s.xray_stopped;
+  const st = !online(s) ? ["节点离线", "bad"] : run ? ["运行中", "ok"] : stopped ? ["已停止", "idle"] : ["未运行", "bad"];
+  const ok = canSwitch(s), canStop = ok && !verLt(s.agent_version, "0.20.0");
+  return h("div", { class: "card xbar" },
+    h("span", { class: "pill " + st[1] }, `Xray · ${st[0]}`),
+    h("button", { class: "xver", title: "切换 Xray 版本", onclick: () => xrayDialog(s) }, h("span", { class: "mono" }, `v${s.xray_version.replace(/^v/, "")}`), ic("down")),
+    xrayOld(s) ? h("span", { class: "tag org" }, `可升级到 ${S.ver.xray}`) : S.ver.xray ? h("span", { class: "tag" }, "最新") : null,
+    h("span", { class: "sp" }),
+    !ok ? h("span", { class: "mute sm" }, `Agent 升级到 ${S.ver.xraySwitchMin} 后可控制内核`) : null,
+    ok && btn("重启", () => confirmDlg("重启 Xray 内核", `重启「${s.name}」的 Xray 内核，连接会中断几秒。`, "重启", () => xrayAct(s, "restart_xray", "已通知，约 1 分钟内重启")()), "", "refresh"),
+    canStop && (stopped || !run
+      ? btn("启动", xrayAct(s, "start_xray", "已通知，约 1 分钟内启动"), "", "play")
+      : btn("停止", () => confirmDlg("停止 Xray 内核", `停止后「${s.name}」上的所有线路都不可用，直到手动启动。Agent 不会自动拉起。`, "停止", () => xrayAct(s, "stop_xray", "已通知，约 1 分钟内停止")()), "", "stop")),
+    ok && btn("切换版本", () => xrayDialog(s), "", "refresh"));
+}
+const restartXray = (s) => xrayAct(s, "restart_xray", "已通知，约 1 分钟内重启");
+// 切换 Xray 版本：官方近期版本列表，点选一个再确认（可升级也可降级）
 function xrayDialog(s) {
-  if (!canSwitch(s)) return dialog(`Xray 内核 · ${s.name}`, h("p", { class: "mute", style: "margin:14px 0 0" }, `切换内核需要 Agent ${S.ver.xraySwitchMin} 以上，这个节点是 ${s.agent_version || "未知"}。`),
+  if (!canSwitch(s)) return dialog(`切换 Xray 版本 · ${s.name}`, h("p", { class: "mute", style: "margin:14px 0 0" }, `切换内核需要 Agent ${S.ver.xraySwitchMin} 以上，这个节点是 ${s.agent_version || "未知"}。`),
     [["关闭"], ["升级 Agent", () => { setTimeout(() => upgradeAgent(s), 0); }, "pri"]]);
   const cur = (s.xray_version || "").replace(/^v/, ""), latest = S.ver.xray;
   const list = (S.ver.xrayList || []).length ? S.ver.xrayList : latest ? [{ v: latest, date: "" }] : [];
-  const sel = h("select", {}, list.map((x) => h("option", { value: x.v, selected: x.v === latest ? "" : null },
-    [x.v, x.date && ` · ${x.date}`, x.v === latest && "（最新）", x.v === cur && "（当前）"].filter(Boolean).join(""))));
-  dialog(`Xray 内核 · ${s.name}`, h("div", {},
-    h("div", { class: "list", style: "margin-top:8px" }, kv("当前版本", h("span", { class: "mono" }, cur || "—")), kv("最新版本", h("span", { class: "mono" }, latest || "—")), kv("运行状态", s.xray_running ? pill("ok", "运行中") : pill("bad", "未运行"))),
-    list.length ? field("切换到版本", sel, "切换后自动重启生效，连接会中断几秒。新版本先校验当前配置，不兼容不会替换；启动失败自动换回原版本。") : h("div", { class: "note" }, "暂时取不到 Xray 版本列表，稍后在 设置 → 更新 里点「检查更新」。")),
-    [["取消"], ["切换并重启", async () => {
-      if (sel.value === cur) { toast(`已经是 ${cur}`); return false; }
-      await api("POST", `/api/servers/${s.id}/action`, { action: "xray_switch", version: sel.value }); toast(`已通知，约 1 分钟内切换到 ${sel.value}`); await refresh();
-    }, "pri"]],
-    [["仅重启内核", () => restartXray(s)()]]);
+  let pick = null;
+  const go = h("button", { class: "btn pri", disabled: true }, "切换");
+  const rows = list.map((x) => {
+    const r = h("button", { type: "button", class: "vrow" + (x.v === cur ? " cur" : ""), disabled: x.v === cur, onclick: () => {
+      pick = x.v; rows.forEach((y) => y.classList.toggle("on", y === r)); go.disabled = false; go.textContent = `切换到 v${x.v}`; } },
+      h("span", { class: "radio" }), h("span", { class: "mono", style: "font-weight:500" }, `v${x.v}`),
+      h("span", { class: "sp" }), x.v === latest ? h("span", { class: "tag" }, "最新") : null, x.v === cur ? h("span", { class: "tag grn" }, "当前") : null);
+    return r;
+  });
+  dialog(`切换 Xray 版本 · ${s.name}`, h("div", {},
+    h("div", { class: "notice warn", style: "margin-top:14px" }, ic("alert"), h("span", { class: "sp" }, "切换后自动重启内核，连接会中断几秒。新版本先校验当前配置，不兼容不会替换；启动失败自动换回原版本。")),
+    list.length ? h("div", { class: "vlist" }, rows) : h("div", { class: "empty" }, "暂时取不到 Xray 版本列表，稍后在 设置 → 更新 里点「检查更新」")), [["取消"]]);
+  go.addEventListener("click", act(async () => { if (!pick) return; await api("POST", `/api/servers/${s.id}/action`, { action: "xray_switch", version: pick }); $("#dlg").close(); toast(`已通知，约 1 分钟内切换到 v${pick}`); await refresh(); }));
+  $("#dlg .dlg-f").append(go);
 }
 const noteList = (notes) => h("ul", { class: "notes" }, notes.map((n) => h("li", {}, n)));
 function setUpdate() {
@@ -1462,8 +1497,9 @@ function setUpdate() {
   // 面板：版本、更新内容、更新方式
   const panel = h("div", { class: "card" },
     h("div", { class: "card-h" }, h("h3", {}, "面板"), newer ? pill("warn", `可更新到 v${V.latest}`) : V.upstream ? pill("ok", "最新") : pill("idle", "手动部署"), h("span", { class: "sp" }),
+      !V.upstream ? h("span", { class: "mute sm" }, "更新方式：拉取新代码后运行 wrangler deploy") : null,
       V.upstream ? btn("检查更新", check, "sm", "refresh") : null),
-    h("div", { class: "card-b upd" },
+    h("div", { class: "card-b " + (V.upstream ? "upd" : "") },
       h("div", {},
         h("div", { class: "list" }, kv("当前版本", h("span", { class: "mono" }, `v${V.panel}`)), kv("最新版本", newer ? h("span", { class: "mono c-warn" }, `v${V.latest}`) : V.upstream && !V.checkedAt ? "—" : "已是最新"),
           kv("检查时间", V.checkedAt ? ago(V.checkedAt) : "—")),
@@ -1477,24 +1513,24 @@ function setUpdate() {
           h("span", { class: "sp" }),
           ready && newer && btn(`立即更新到 v${V.latest}`, () => confirmDlg("更新面板", `把 v${V.latest} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
             const d = await api("POST", "/api/update/run"); toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); }), "pri")))
-      : h("div", { class: "upd-cfg" }, h("div", { class: "lbl" }, ic("refresh"), "更新方式"), h("div", { class: "mute sm" }, "此面板通过 wrangler 部署，拉取新代码后重新运行 wrangler deploy 即可。"))));
+      : null));
   // 节点组件：Agent 随面板自动升级；Xray 内核手动升级
   const auto = sw(V.agentAuto, async () => { await api("POST", "/api/agent-auto", { on: !V.agentAuto }); await refresh(); render(true); toast(!V.agentAuto ? "已开启 Agent 自动升级" : "已关闭 Agent 自动升级"); });
   const comp = h("div", { class: "card" },
     h("div", { class: "card-h" }, h("h3", {}, "节点组件"), h("span", { class: "mute sm" }, `Agent 最新 ${V.agent} · Xray 内核最新 ${V.xray || "—"}`), h("span", { class: "sp" }),
       h("label", { class: "row", style: "gap:8px;font-size:13px;cursor:pointer" }, "Agent 自动升级", auto)),
-    h("div", { class: "card-b mute sm", style: "padding-bottom:4px" },
-      "Agent 随面板版本发布：面板更新后，各节点在下一次心跳时自动升级（每 6 小时最多尝试一次）。Xray 内核不自动升级：点「切换版本」选择要用的版本（可升级也可降级），切换后自动重启；新版本先校验现有配置，不兼容不会替换，启动失败自动换回。"),
+    h("div", { class: "card-b mute sm", style: "padding-bottom:12px" }, "Agent 随面板更新自动升级；Xray 内核手动切换，点版本号选择。"),
     nodes.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
       h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "Agent"), h("th", {}, "Xray 内核"), h("th", {}))),
       h("tbody", {}, nodes.map((x) => h("tr", {},
         h("td", {}, nodeLink(x)),
         h("td", { class: "mono" }, x.agent_version || "—", agentOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, "可升级") : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
-        h("td", { class: "mono" }, x.xray_version || "—", !x.xray_version ? null : xrayOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, `可升级到 ${V.xray}`) : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
+        h("td", {}, x.xray_version ? h("span", { class: "row", style: "gap:8px;flex-wrap:nowrap" }, h("span", { class: "dot " + (x.xray_running ? "ok" : x.xray_stopped ? "" : "bad"), title: x.xray_running ? "运行中" : x.xray_stopped ? "已停止" : "未运行" }),
+          h("button", { class: "xver", title: "切换 Xray 版本", onclick: () => xrayDialog(x) }, h("span", { class: "mono" }, `v${x.xray_version.replace(/^v/, "")}`), ic("down")),
+          xrayOld(x) ? h("span", { class: "tag org" }, `可升级到 ${V.xray}`) : h("span", { class: "tag" }, "最新")) : "—"),
         h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:6px;justify-content:flex-end" },
           agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm"),
-          !!x.xray_version && btn("切换版本", () => xrayDialog(x), "sm"),
-          !!x.xray_version && canSwitch(x) && btn("重启内核", () => confirmDlg("重启 Xray 内核", `重启「${x.name}」的 Xray 内核，连接会中断几秒。`, "重启", () => restartXray(x)()), "sm")))))))) : h("div", { class: "empty" }, "还没有节点"));
+          h("a", { class: "btn sm", href: nodeHref(x.id) }, "内核控制")))))))) : h("div", { class: "empty" }, "还没有节点"));
   return h("div", { class: "stack" }, panel, comp);
 }
 

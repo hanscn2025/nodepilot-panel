@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.24.0";
+const PANEL_VERSION = "0.25.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -242,7 +242,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "11";
+const SCHEMA_V = "12";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -254,6 +254,7 @@ const ADD_COLS = [
   ["servers", "upgrade_at INTEGER NOT NULL DEFAULT 0"],
   ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
   ["servers", "gp_info TEXT NOT NULL DEFAULT '{}'"],
+  ["servers", "xray_stopped INTEGER NOT NULL DEFAULT 0"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -622,13 +623,15 @@ async function admin(req, env, url) {
       return json({ ok: true });
     }
     // 切换到指定 Xray 版本（可升级也可降级），或只重启内核
-    if (a === "xray_switch" || a === "restart_xray") {
-      if (!s.agent_version || verLt(s.agent_version, XRAY_SWITCH_MIN)) return bad(`先把这个节点的 Agent 升级到 ${XRAY_SWITCH_MIN} 以上`);
+    if (a === "xray_switch" || a === "restart_xray" || a === "stop_xray" || a === "start_xray") {
+      const min = a === "stop_xray" || a === "start_xray" ? "0.20.0" : XRAY_SWITCH_MIN;
+      if (!s.agent_version || verLt(s.agent_version, min)) return bad(`先把这个节点的 Agent 升级到 ${min} 以上`);
       const ver = String(body.version || "").replace(/^v/, "");
       if (a === "xray_switch" && !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ver)) return bad("版本号格式不对");
-      const acts = new Set(JSON.parse(s.actions)); acts.add(a === "restart_xray" ? "restart_xray" : `xray:${ver}`);
+      const acts = new Set(JSON.parse(s.actions).filter((x) => !/^(xray:|restart_xray|stop_xray|start_xray)/.test(x)));   // 只保留最后一次内核操作
+      acts.add(a === "xray_switch" ? `xray:${ver}` : a);
       await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
-      await event(env, id, a === "restart_xray" ? "重启 Xray 内核" : `切换 Xray 内核：${s.xray_version || "未知"} → ${ver}`);
+      await event(env, id, { restart_xray: "重启 Xray 内核", stop_xray: "停止 Xray 内核", start_xray: "启动 Xray 内核" }[a] || `切换 Xray 内核：${s.xray_version || "未知"} → ${ver}`);
       return json({ ok: true });
     }
     if (a === "upgrade_xray") {
@@ -1128,7 +1131,8 @@ async function agentHello(req, env, s) {
   const alerts = JSON.parse(s.alerts || "{}");
   let changed = false;
   if (alerts.offline) { delete alerts.offline; changed = true; await event(env, s.id, "节点重新上线", true); }
-  if ((+b.applied_version || 0) > 0 && !b.xray_running && !alerts.xray) {
+  if (!!b.xray_stopped !== !!s.xray_stopped) await env.DB.prepare("UPDATE servers SET xray_stopped=? WHERE id=?").bind(b.xray_stopped ? 1 : 0, s.id).run();
+  if ((+b.applied_version || 0) > 0 && !b.xray_running && !b.xray_stopped && !alerts.xray) {
     alerts.xray = 1; changed = true; await event(env, s.id, "Xray 没在运行" + (b.error ? `：${String(b.error).slice(0, 200)}` : ""), true);
   } else if (b.xray_running && alerts.xray) { delete alerts.xray; changed = true; await event(env, s.id, "Xray 已恢复运行", true); }
   if (changed) await env.DB.prepare("UPDATE servers SET alerts=? WHERE id=?").bind(JSON.stringify(alerts), s.id).run();

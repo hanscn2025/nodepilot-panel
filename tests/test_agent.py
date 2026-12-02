@@ -279,6 +279,40 @@ class XrayUpgradeTest(unittest.TestCase):
         self.assertEqual(set(self.files().values()), {"old"}, "新内核起不来要换回旧的")
 
 
+class XrayControlTest(unittest.TestCase):
+    def run_ctl(self, acts, state, running=True):
+        calls = []
+        with mock.patch.object(agent, "sh", side_effect=lambda *c, **k: calls.append(c) or subprocess.CompletedProcess(c, 0, "", "")), \
+             mock.patch.object(agent, "xray_running", return_value=running), mock.patch.object(agent, "save"), \
+             mock.patch.object(agent, "collect_traffic"), mock.patch.object(agent.time, "sleep"):
+            err = agent.xray_control(acts, state, "旧错误")
+        return calls, err
+
+    def test_stop_sets_flag(self):
+        state = {}
+        calls, _ = self.run_ctl(["stop_xray"], state)
+        self.assertTrue(state["xray_stopped"], "手动停止后 agent 不能自己再拉起来")
+        self.assertIn(("systemctl", "stop", agent.XRAY_UNIT), calls)
+
+    def test_start_clears_flag(self):
+        state = {"xray_stopped": True}
+        calls, _ = self.run_ctl(["start_xray"], state)
+        self.assertNotIn("xray_stopped", state)
+        self.assertIn(("systemctl", "restart", agent.XRAY_UNIT), calls)
+
+    def test_switch_clears_flag_and_error(self):
+        state = {"xray_stopped": True}
+        with mock.patch.object(agent, "upgrade_xray") as up:
+            _, err = self.run_ctl(["xray:26.10.31"], state)
+        up.assert_called_once_with("26.10.31")
+        self.assertIsNone(err)
+        self.assertNotIn("xray_stopped", state)
+
+    def test_no_action_keeps_error(self):
+        _, err = self.run_ctl(["check"], {})
+        self.assertEqual(err, "旧错误")
+
+
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
         with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:

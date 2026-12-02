@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -135,6 +135,33 @@ def download_xray(tag, dest):
             with zf.open(name) as src, open(f"{dest}/{'np-xray' if name == 'xray' else name}", "wb") as dst:
                 shutil.copyfileobj(src, dst)
     os.chmod(f"{dest}/np-xray", 0o755)
+
+
+def xray_control(acts, state, err):
+    """面板下发的内核操作：切换版本（xray:<版本> / upgrade_xray）、重启、停止、启动。返回新的错误信息"""
+    want = next((a[5:] for a in acts if isinstance(a, str) and a.startswith("xray:")), None)
+    if "upgrade_xray" in acts or want:
+        state.pop("xray_stopped", None); save(STATE, state)      # 切换版本后内核一定是运行状态
+        try:
+            upgrade_xray(want)
+            return None
+        except Exception as e:
+            log("内核切换：", e)
+            return str(e)[:300]
+    if "stop_xray" in acts:
+        state["xray_stopped"] = True; save(STATE, state)
+        if xray_running():
+            collect_traffic()
+        sh("systemctl", "stop", XRAY_UNIT)
+        log("Xray 内核已手动停止")
+    elif "start_xray" in acts or "restart_xray" in acts:
+        state.pop("xray_stopped", None); save(STATE, state)
+        if xray_running():
+            collect_traffic()
+        sh("systemctl", "restart", XRAY_UNIT)
+        time.sleep(2)
+        log(("Xray 内核已启动" if "start_xray" in acts else "Xray 内核已重启") if xray_running() else "Xray 内核没有运行起来")
+    return err
 
 
 def upgrade_xray(tag=None):
@@ -463,12 +490,13 @@ def apply(cfg, state):
     if t.returncode:
         raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])
     os.replace(XRAY_CONF_NEW, XRAY_CONF)
-    if xray_running():
-        collect_traffic()                   # 重启会清零 xray 的计数，先把没读的流量收走
-    sh("systemctl", "restart", XRAY_UNIT, check=True)
-    time.sleep(2)
-    if not xray_running():
-        raise RuntimeError("xray 启动失败：" + sh("journalctl", "-u", XRAY_UNIT, "-n", "5", "--no-pager").stdout[-300:])
+    if not state.get("xray_stopped"):           # 管理员手动停止了内核：只更新配置，不启动
+        if xray_running():
+            collect_traffic()                   # 重启会清零 xray 的计数，先把没读的流量收走
+        sh("systemctl", "restart", XRAY_UNIT, check=True)
+        time.sleep(2)
+        if not xray_running():
+            raise RuntimeError("xray 启动失败：" + sh("journalctl", "-u", XRAY_UNIT, "-n", "5", "--no-pager").stdout[-300:])
     open_firewall([(r["port"], "udp" if r["kind"] == "hy2" else "tcp") for r in cfg["routes"]] +
                   [(r["port"], "udp") for r in cfg["routes"] if r["kind"] == "ss"] +
                   [(int(x["port"]), "tcp") for x in cfg.get("relays_in") or []])
@@ -932,7 +960,7 @@ def main():
                 ip, ip_at = public_ip() or ip, time.time()
                 state["public_ip"] = ip
             hello = {
-                "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(),
+                "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(), "xray_stopped": bool(state.get("xray_stopped")),
                 "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
                 "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
                 "want_config": not state.get("routes"), "error": err,
@@ -964,7 +992,7 @@ def main():
                 except Exception as e:
                     err = f"应用配置失败：{e}"
                     log(err)
-            elif state.get("routes") and not xray_running():
+            elif state.get("routes") and not xray_running() and not state.get("xray_stopped"):
                 sh("systemctl", "restart", XRAY_UNIT)
             acts = resp.get("actions") or []
             if "check" in acts:
@@ -979,18 +1007,7 @@ def main():
                 check_relays(state)
             if "upgrade" in acts:
                 upgrade(panel)
-            want = next((a[5:] for a in acts if isinstance(a, str) and a.startswith("xray:")), None)
-            if "upgrade_xray" in acts or want:
-                try:
-                    upgrade_xray(want)
-                    err = None
-                except Exception as e:
-                    err = str(e)[:300]
-                    log("内核切换：", err)
-            elif "restart_xray" in acts:
-                sh("systemctl", "restart", XRAY_UNIT)
-                time.sleep(2)
-                log("Xray 内核已重启" if xray_running() else "Xray 内核重启后没有运行")
+            err = xray_control(acts, state, err)
             if "refresh_ip" in acts:
                 ip_at = 0                                   # 下一轮立刻重新获取公网 IP
             force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)

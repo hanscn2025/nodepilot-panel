@@ -257,10 +257,21 @@ test("发版检查：面板版本号和更新日志第一条一致，状态里�
   assert.ok(h.actions.includes("upgrade_xray"), "升级内核指令随心跳下发给 Agent");
   assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "xray_switch", version: "25;rm -rf /" })).status, 400, "版本号要校验");
   assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "xray_switch", version: "v25.3.6" })).status, 200);
-  assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "restart_xray" })).status, 200);
   const h2 = await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6" });
-  assert.ok(h2.actions.includes("xray:25.3.6") && h2.actions.includes("restart_xray"), "切换和重启指令随心跳下发");
+  assert.ok(h2.actions.includes("xray:25.3.6"), "切换指令随心跳下发");
+  assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "restart_xray" })).status, 200);
+  assert.ok((await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6" })).actions.includes("restart_xray"), "重启指令随心跳下发");
   assert.ok((await state()).events.some((e) => e.msg.includes("Xray 内核已切换：26.11.9 → 25.3.6")), "上报的内核版本变了要记一条活动");
+  // 停止 / 启动：只保留最后一次内核操作；手动停止不算故障
+  await api("POST", `/api/servers/${srvId}/action`, { action: "stop_xray" });
+  const h3 = await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6" });
+  assert.ok(h3.actions.includes("stop_xray") && !h3.actions.some((x) => x.startsWith("xray:") || x === "restart_xray"), "新的内核操作覆盖旧的");
+  const evN = (await state()).events.length;
+  await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6", xray_running: false, xray_stopped: true });
+  const st2 = await state();
+  assert.equal(st2.servers[0].xray_stopped, 1);
+  assert.ok(!st2.events.slice(0, st2.events.length - evN + 1).some((e) => e.msg.includes("Xray 没在运行")), "手动停止不告警");
+  await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6", xray_running: true, xray_stopped: false });
 });
 
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
