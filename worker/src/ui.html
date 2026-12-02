@@ -10,43 +10,43 @@
 <style>
 :root{
   --mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  --bg:#f5f5f5;--panel:#ffffff;--side:#ffffff;--input:#ffffff;--pop:#ffffff;--pop-h:#f5f5f5;--rowh:#fafafa;--thead:#fafafa;
-  --fg:#1f1f1f;--strong:#000000;--fg2:#434343;--mute:#8c8c8c;--faint:#bfbfbf;
-  --line:#f0f0f0;--line2:#f0f0f0;--ctl:#d9d9d9;--ctl-h:#4096ff;--hover:#f5f5f5;
-  --pri:#1677ff;--pri-h:#4096ff;--pri-bg:#e6f4ff;--pri-bd:#91caff;--acc:#1677ff;--acc-h:#4096ff;--acc-fg:#ffffff;--ring:rgba(5,145,255,.12);--sel:#bae0ff;
-  --ok:#52c41a;--ok-t:#389e0d;--ok-bg:#f6ffed;--ok-bd:#b7eb8f;
-  --warn:#faad14;--warn-t:#d48806;--warn-bg:#fffbe6;--warn-bd:#ffe58f;
-  --bad:#ff4d4f;--bad-t:#cf1322;--bad-bg:#fff1f0;--bad-bd:#ffa39e;
-  --idle:#bfbfbf;--idle-t:#595959;--idle-bg:#fafafa;--idle-bd:#d9d9d9;
-  --info:#1677ff;--info-t:#0958d9;--info-bg:#e6f4ff;--info-bd:#91caff;
-  --pur-t:#531dab;--pur-bg:#f9f0ff;--pur-bd:#d3adf7;--cyan-t:#08979c;--cyan-bg:#e6fffb;--cyan-bd:#87e8de;--grn-t:#389e0d;--grn-bg:#f6ffed;--grn-bd:#b7eb8f;
-  --sh-card:0 1px 2px rgba(0,0,0,.03),0 1px 6px -1px rgba(0,0,0,.02),0 2px 4px rgba(0,0,0,.02);--shadow-lg:0 6px 16px rgba(0,0,0,.08),0 3px 6px -4px rgba(0,0,0,.12),0 9px 28px 8px rgba(0,0,0,.05);color-scheme:light;
+  --bg:#fafafa;--panel:#ffffff;--side:#ffffff;--input:#ffffff;--pop:#ffffff;--pop-h:#f5f5f5;--rowh:#fafafa;--thead:#fafafa;
+  --fg:#171717;--strong:#0a0a0a;--fg2:#404040;--mute:#737373;--faint:#a3a3a3;
+  --line:#ebebeb;--line2:#f2f2f2;--ctl:#e0e0e0;--ctl-h:#a3a3a3;--hover:#f4f4f4;
+  --pri:#171717;--pri-h:#404040;--pri-bg:#f2f2f2;--pri-bd:#d4d4d4;--acc:#171717;--acc-h:#404040;--acc-fg:#ffffff;--ring:rgba(0,0,0,.08);--sel:#e5e5e5;
+  --ok:#16a34a;--ok-t:#15803d;--ok-bg:#f0fdf4;--ok-bd:#bbf7d0;
+  --warn:#f59e0b;--warn-t:#b45309;--warn-bg:#fffbeb;--warn-bd:#fde68a;
+  --bad:#ef4444;--bad-t:#b91c1c;--bad-bg:#fef2f2;--bad-bd:#fecaca;
+  --idle:#a3a3a3;--idle-t:#525252;--idle-bg:#fafafa;--idle-bd:#e5e5e5;
+  --info:#525252;--info-t:#404040;--info-bg:#f5f5f5;--info-bd:#e0e0e0;
+  --tag-t:#404040;--tag-bg:#fafafa;--tag-bd:#e5e5e5;
+  --sh-card:0 1px 2px rgba(0,0,0,.04);--shadow-lg:0 8px 24px rgba(0,0,0,.10),0 2px 6px rgba(0,0,0,.05);color-scheme:light;
 }
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){
-  --bg:#000000;--panel:#141414;--side:#141414;--input:#141414;--pop:#1f1f1f;--pop-h:#2a2a2a;--rowh:#1d1d1d;--thead:#1d1d1d;
-  --fg:rgba(255,255,255,.85);--strong:#ffffff;--fg2:rgba(255,255,255,.75);--mute:rgba(255,255,255,.45);--faint:rgba(255,255,255,.25);
-  --line:#303030;--line2:#262626;--ctl:#424242;--ctl-h:#3c89e8;--hover:rgba(255,255,255,.06);
-  --pri:#1668dc;--pri-h:#3c89e8;--pri-bg:#111a2c;--pri-bd:#15325b;--acc:#1668dc;--acc-h:#3c89e8;--acc-fg:#ffffff;--ring:rgba(0,60,180,.25);--sel:#15325b;
-  --ok:#49aa19;--ok-t:#49aa19;--ok-bg:#162312;--ok-bd:#274916;
-  --warn:#d89614;--warn-t:#d89614;--warn-bg:#2b2111;--warn-bd:#594214;
-  --bad:#dc4446;--bad-t:#dc4446;--bad-bg:#2c1618;--bad-bd:#5b2526;
-  --idle:#595959;--idle-t:rgba(255,255,255,.65);--idle-bg:#1f1f1f;--idle-bd:#424242;
-  --info:#1668dc;--info-t:#3c89e8;--info-bg:#111a2c;--info-bd:#15325b;
-  --pur-t:#854eca;--pur-bg:#1a1325;--pur-bd:#301c4d;--cyan-t:#13a8a8;--cyan-bg:#112123;--cyan-bd:#144848;--grn-t:#49aa19;--grn-bg:#162312;--grn-bd:#274916;
-  --sh-card:none;--shadow-lg:0 6px 16px rgba(0,0,0,.6);color-scheme:dark;
+  --bg:#000000;--panel:#0a0a0a;--side:#0a0a0a;--input:#0a0a0a;--pop:#141414;--pop-h:#1f1f1f;--rowh:#111111;--thead:#0f0f0f;
+  --fg:#ededed;--strong:#ffffff;--fg2:#c7c7c7;--mute:#8f8f8f;--faint:#5c5c5c;
+  --line:#1f1f1f;--line2:#171717;--ctl:#2e2e2e;--ctl-h:#525252;--hover:#1a1a1a;
+  --pri:#ededed;--pri-h:#ffffff;--pri-bg:#1f1f1f;--pri-bd:#333333;--acc:#ededed;--acc-h:#ffffff;--acc-fg:#0a0a0a;--ring:rgba(255,255,255,.10);--sel:#333333;
+  --ok:#22c55e;--ok-t:#4ade80;--ok-bg:#0b2314;--ok-bd:#14532d;
+  --warn:#f59e0b;--warn-t:#fbbf24;--warn-bg:#2a1d05;--warn-bd:#5c3d0a;
+  --bad:#ef4444;--bad-t:#f87171;--bad-bg:#2c1011;--bad-bd:#5f1d1f;
+  --idle:#525252;--idle-t:#a3a3a3;--idle-bg:#141414;--idle-bd:#2e2e2e;
+  --info:#a3a3a3;--info-t:#d4d4d4;--info-bg:#1a1a1a;--info-bd:#333333;
+  --tag-t:#c7c7c7;--tag-bg:#141414;--tag-bd:#2e2e2e;
+  --sh-card:none;--shadow-lg:0 8px 24px rgba(0,0,0,.6);color-scheme:dark;
 }}
 :root[data-theme=dark]{
-  --bg:#000000;--panel:#141414;--side:#141414;--input:#141414;--pop:#1f1f1f;--pop-h:#2a2a2a;--rowh:#1d1d1d;--thead:#1d1d1d;
-  --fg:rgba(255,255,255,.85);--strong:#ffffff;--fg2:rgba(255,255,255,.75);--mute:rgba(255,255,255,.45);--faint:rgba(255,255,255,.25);
-  --line:#303030;--line2:#262626;--ctl:#424242;--ctl-h:#3c89e8;--hover:rgba(255,255,255,.06);
-  --pri:#1668dc;--pri-h:#3c89e8;--pri-bg:#111a2c;--pri-bd:#15325b;--acc:#1668dc;--acc-h:#3c89e8;--acc-fg:#ffffff;--ring:rgba(0,60,180,.25);--sel:#15325b;
-  --ok:#49aa19;--ok-t:#49aa19;--ok-bg:#162312;--ok-bd:#274916;
-  --warn:#d89614;--warn-t:#d89614;--warn-bg:#2b2111;--warn-bd:#594214;
-  --bad:#dc4446;--bad-t:#dc4446;--bad-bg:#2c1618;--bad-bd:#5b2526;
-  --idle:#595959;--idle-t:rgba(255,255,255,.65);--idle-bg:#1f1f1f;--idle-bd:#424242;
-  --info:#1668dc;--info-t:#3c89e8;--info-bg:#111a2c;--info-bd:#15325b;
-  --pur-t:#854eca;--pur-bg:#1a1325;--pur-bd:#301c4d;--cyan-t:#13a8a8;--cyan-bg:#112123;--cyan-bd:#144848;--grn-t:#49aa19;--grn-bg:#162312;--grn-bd:#274916;
-  --sh-card:none;--shadow-lg:0 6px 16px rgba(0,0,0,.6);color-scheme:dark;
+  --bg:#000000;--panel:#0a0a0a;--side:#0a0a0a;--input:#0a0a0a;--pop:#141414;--pop-h:#1f1f1f;--rowh:#111111;--thead:#0f0f0f;
+  --fg:#ededed;--strong:#ffffff;--fg2:#c7c7c7;--mute:#8f8f8f;--faint:#5c5c5c;
+  --line:#1f1f1f;--line2:#171717;--ctl:#2e2e2e;--ctl-h:#525252;--hover:#1a1a1a;
+  --pri:#ededed;--pri-h:#ffffff;--pri-bg:#1f1f1f;--pri-bd:#333333;--acc:#ededed;--acc-h:#ffffff;--acc-fg:#0a0a0a;--ring:rgba(255,255,255,.10);--sel:#333333;
+  --ok:#22c55e;--ok-t:#4ade80;--ok-bg:#0b2314;--ok-bd:#14532d;
+  --warn:#f59e0b;--warn-t:#fbbf24;--warn-bg:#2a1d05;--warn-bd:#5c3d0a;
+  --bad:#ef4444;--bad-t:#f87171;--bad-bg:#2c1011;--bad-bd:#5f1d1f;
+  --idle:#525252;--idle-t:#a3a3a3;--idle-bg:#141414;--idle-bd:#2e2e2e;
+  --info:#a3a3a3;--info-t:#d4d4d4;--info-bg:#1a1a1a;--info-bd:#333333;
+  --tag-t:#c7c7c7;--tag-bg:#141414;--tag-bd:#2e2e2e;
+  --sh-card:none;--shadow-lg:0 8px 24px rgba(0,0,0,.6);color-scheme:dark;
 }
 *{box-sizing:border-box}
 html,body{height:100%}
@@ -56,12 +56,12 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 svg.i.dots{stroke-width:3.2}
 b,strong{font-weight:600}
 a{color:inherit;text-decoration:none}
-a.lk{color:var(--pri);cursor:pointer}a.lk:hover{color:var(--pri-h)}
-.crumb{color:var(--mute)}.crumb:hover{color:var(--pri)}
+a.lk{color:var(--strong);cursor:pointer}a.lk:hover{text-decoration:underline;text-underline-offset:3px}
+.crumb{color:var(--mute)}.crumb:hover{color:var(--fg)}
 .hide{display:none!important}
-.mono{font-family:var(--mono);font-size:12.5px}
+.mono{font-family:var(--mono);font-size:12.5px;letter-spacing:-.01em}
 .mute{color:var(--mute)}.faint{color:var(--faint)}
-.sm{font-size:12.5px}
+.sm{font-size:13px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .sp{flex:1}
 .nowrap{white-space:nowrap}
@@ -70,12 +70,12 @@ a.lk{color:var(--pri);cursor:pointer}a.lk:hover{color:var(--pri-h)}
 /* 布局：左侧栏 + 内容 */
 .shell{display:grid;grid-template-columns:208px minmax(0,1fr);min-height:100vh}
 aside{background:var(--side);border-right:1px solid var(--line);padding:16px 10px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh}
-.brand{display:flex;align-items:center;gap:10px;padding:4px 10px 18px;font-weight:700;font-size:16px;letter-spacing:.01em;color:var(--strong)}
-.logo{width:26px;height:26px;border-radius:7px;background:var(--pri);display:grid;place-items:center;flex:none}
-.logo svg{width:14px;height:14px;stroke:#fff;stroke-width:2.4}
-.nav{display:flex;align-items:center;gap:10px;height:40px;padding:0 14px;border-radius:8px;color:var(--fg);cursor:pointer;border:0;background:none;font:inherit;font-size:14px;text-align:left;width:100%}
-.nav:hover{background:var(--hover)}
-.nav.on{background:var(--pri-bg);color:var(--pri)}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 12px 20px;font-weight:600;font-size:15px;letter-spacing:-.01em;color:var(--strong)}
+.logo{width:26px;height:26px;border-radius:7px;background:var(--acc);display:grid;place-items:center;flex:none}
+.logo svg{width:14px;height:14px;stroke:var(--acc-fg);stroke-width:2.4}
+.nav{display:flex;align-items:center;gap:10px;height:38px;padding:0 12px;border-radius:6px;color:var(--fg2);cursor:pointer;border:0;background:none;font:inherit;font-size:14px;text-align:left;width:100%}
+.nav:hover{background:var(--hover);color:var(--strong)}
+.nav.on{background:var(--pri-bg);color:var(--strong);font-weight:500}
 .side-foot{margin-top:auto;display:flex;flex-direction:column;gap:2px;border-top:1px solid var(--line);padding-top:10px}
 .ver{font-family:var(--mono);font-size:12px;color:var(--mute);padding:4px 14px}
 .ver:empty{display:none}
@@ -89,9 +89,9 @@ aside{background:var(--side);border-right:1px solid var(--line);padding:16px 10p
 .h1st{display:inline-flex;vertical-align:middle;margin-left:10px;font-size:12px;font-weight:400}
 
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;font:inherit;font-size:14px;height:32px;padding:0 15px;border:1px solid var(--ctl);border-radius:6px;background:var(--panel);color:var(--fg);cursor:pointer;white-space:nowrap;box-shadow:0 2px 0 rgba(0,0,0,.02);transition:all .2s}
-.btn:hover{color:var(--pri-h);border-color:var(--pri-h)}
-.btn.pri{background:var(--pri);border-color:var(--pri);color:#fff;box-shadow:0 2px 0 rgba(5,145,255,.1)}
-.btn.pri:hover{background:var(--pri-h);border-color:var(--pri-h);color:#fff}
+.btn:hover{border-color:var(--ctl-h);background:var(--hover)}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:var(--acc-fg);box-shadow:none}
+.btn.pri:hover{background:var(--acc-h);border-color:var(--acc-h);color:var(--acc-fg)}
 .btn.danger{color:var(--bad-t)}.btn.danger:hover{border-color:var(--bad);color:var(--bad)}
 .btn.ghost{border-color:transparent;background:none;box-shadow:none}
 .btn.ghost:hover{background:var(--hover);color:var(--fg)}
@@ -104,14 +104,14 @@ aside{background:var(--side);border-right:1px solid var(--line);padding:16px 10p
 .ib:hover{background:var(--hover);color:var(--pri)}
 .ib.danger:hover{color:var(--bad)}
 input,textarea,select{font:inherit;font-size:14px;height:32px;padding:0 11px;border:1px solid var(--ctl);border-radius:6px;background:var(--input);color:var(--fg);min-width:0;width:100%;outline:none;transition:all .2s}
-input:hover,textarea:hover,select:hover{border-color:var(--pri-h)}
+input:hover,textarea:hover,select:hover{border-color:var(--ctl-h)}
 input::placeholder,textarea::placeholder{color:var(--faint)}
 textarea{height:auto;padding:6px 11px;font:12.5px/1.6 var(--mono);resize:vertical}
-input:focus,textarea:focus,select:focus{border-color:var(--pri);box-shadow:0 0 0 2px var(--ring)}
+input:focus,textarea:focus,select:focus{border-color:var(--fg);box-shadow:0 0 0 3px var(--ring)}
 input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--pri);flex:none}
 .field{display:block;margin-top:16px}
-.field>span{display:block;font-size:14px;color:var(--fg);margin-bottom:6px}
-.field>small{display:block;color:var(--mute);font-size:12.5px;margin-top:4px}
+.field>span{display:block;font-size:13px;font-weight:500;color:var(--fg2);margin-bottom:6px}
+.field>small{display:block;color:var(--mute);font-size:13px;margin-top:4px}
 .check{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:14px;cursor:pointer;color:var(--fg)}
 .search{position:relative;width:240px}
 .search svg{position:absolute;left:10px;top:8px;color:var(--faint)}
@@ -134,31 +134,28 @@ input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--pri);fle
 .pill.bad{color:var(--bad-t);background:var(--bad-bg);border-color:var(--bad-bd)}
 .pill.info{color:var(--info-t);background:var(--info-bg);border-color:var(--info-bd)}
 .pill.plain{background:var(--hover);border-color:var(--line);color:var(--mute)}.pill.plain:before{display:none}
-.tag{display:inline-flex;align-items:center;height:20px;padding:0 6px;border-radius:4px;font-size:12px;border:1px solid var(--idle-bd);background:var(--idle-bg);color:var(--idle-t);white-space:nowrap;margin-right:4px}
-.tag.blue{color:var(--info-t);background:var(--info-bg);border-color:var(--info-bd)}
-.tag.pur{color:var(--pur-t);background:var(--pur-bg);border-color:var(--pur-bd)}
-.tag.cyan{color:var(--cyan-t);background:var(--cyan-bg);border-color:var(--cyan-bd)}
-.tag.grn{color:var(--grn-t);background:var(--grn-bg);border-color:var(--grn-bd)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:12px;border:1px solid var(--tag-bd);background:var(--tag-bg);color:var(--tag-t);white-space:nowrap;margin-right:4px}
+.tag.grn{color:var(--ok-t);background:var(--ok-bg);border-color:var(--ok-bd)}
 .tag.org{color:var(--warn-t);background:var(--warn-bg);border-color:var(--warn-bd)}
 .tag.red{color:var(--bad-t);background:var(--bad-bg);border-color:var(--bad-bd)}
 .dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--idle);display:inline-block}
-.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}.dot.info{background:var(--pri)}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}.dot.info{background:var(--info)}
 
 /* 指标卡 */
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:var(--sh-card);padding:16px 20px 0;display:flex;flex-direction:column;overflow:hidden;transition:border-color .2s}
-a.stat:hover{border-color:var(--pri-bd)}
-.stat .l{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--pri)}
-.stat .l .ic{width:24px;height:24px;border-radius:6px;background:var(--pri-bg);display:grid;place-items:center}
+a.stat:hover{border-color:var(--ctl-h)}
+.stat .l{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--mute)}
+.stat .l .ic{width:28px;height:28px;border-radius:7px;background:var(--hover);color:var(--fg);display:grid;place-items:center}
 .stat .l .ic svg{width:14px;height:14px}
-.stat .v{font-size:30px;font-weight:600;line-height:1.3;margin-top:10px;color:var(--strong)}
+.stat .v{font-size:28px;font-weight:600;line-height:1.3;margin-top:12px;color:var(--strong);letter-spacing:-.02em}
 .stat .v small{font-size:14px;color:var(--mute);font-weight:400;margin-left:3px}
-.stat .d{font-size:12.5px;color:var(--mute);margin-top:2px;min-height:20px}
+.stat .d{font-size:13px;color:var(--mute);margin-top:2px;min-height:20px}
 .stat .spk{display:block;width:calc(100% + 40px);height:46px;margin:10px -20px 0}
 .stat .nospk{height:16px}
-.sumbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;padding:16px 20px}
-.sumbar .l{font-size:12.5px;color:var(--mute)}
-.sumbar .v{font-size:20px;font-weight:600;color:var(--strong);display:flex;align-items:center;gap:8px;margin-top:2px}
+.sumbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:16px;padding:18px 20px}
+.sumbar .l{font-size:13px;color:var(--mute)}
+.sumbar .v{font-size:22px;font-weight:600;letter-spacing:-.02em;color:var(--strong);display:flex;align-items:center;gap:8px;margin-top:2px}
 .sumbar .v .dot{width:8px;height:8px}
 .segbar{display:flex;gap:3px;margin:12px 0 16px}.segbar i{flex:1;height:6px;border-radius:3px;background:var(--idle)}.segbar i.ok{background:var(--ok)}.segbar i.warn{background:var(--warn)}.segbar i.bad{background:var(--bad)}
 
@@ -172,8 +169,9 @@ a.stat:hover{border-color:var(--pri-bd)}
 .seg button:disabled{opacity:.4;cursor:default}
 
 table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px}
-th{font-size:14px;font-weight:600;color:var(--fg);text-align:left;padding:12px 16px;background:var(--thead);border-bottom:1px solid var(--line);white-space:nowrap}
-td{padding:12px 16px;border-bottom:1px solid var(--line2);vertical-align:middle}
+th{font-size:13px;font-weight:500;color:var(--mute);text-align:left;padding:10px 16px;background:var(--thead);border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{padding-left:20px}th:last-child,td:last-child{padding-right:20px}
+td{padding:13px 16px;border-bottom:1px solid var(--line2);vertical-align:middle}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:var(--rowh)}
 tr.go{cursor:pointer}
@@ -182,16 +180,16 @@ td.act{text-align:right;white-space:nowrap}
 td.ops{white-space:nowrap;width:1%}
 .empty{padding:40px 20px;text-align:center;color:var(--mute)}
 .bar{height:6px;border-radius:999px;background:var(--hover);overflow:hidden;width:140px;margin-top:6px}
-.bar i{display:block;height:100%;background:var(--pri);border-radius:999px}
+.bar i{display:block;height:100%;background:var(--fg);border-radius:999px}
 .bar i.warn{background:var(--warn)}.bar i.bad{background:var(--bad)}
-.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--pri-bg);color:var(--pri);flex:none}
+.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--hover);color:var(--fg2);border:1px solid var(--line);flex:none}
 .lrow{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line2)}
 .lrow:last-child{border-bottom:0}
 .step{display:flex;align-items:center;gap:14px;padding:16px 20px;border-bottom:1px solid var(--line2)}
 .step:last-child{border-bottom:0}
 .step .n{flex:none;width:28px;height:28px;border-radius:999px;display:grid;place-items:center;font-size:13px;font-weight:600;border:1px solid var(--ctl);color:var(--mute)}
-.step.done .n{background:var(--pri);border-color:var(--pri);color:#fff}
-.step.cur .n{border-color:var(--pri);color:var(--pri)}
+.step.done .n{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+.step.cur .n{border-color:var(--strong);color:var(--strong)}
 .step .t{font-weight:500}.step.done .t{color:var(--mute)}
 .step .x{flex:1;min-width:0}
 .sec-t{font-size:12.5px;color:var(--mute);font-weight:500}
@@ -232,14 +230,14 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 #toast.on{opacity:1;transform:translateX(-50%)}
 
 .tabs{display:flex;gap:4px;margin:0 0 16px;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line)}
-.tab{display:flex;align-items:center;gap:7px;padding:10px 12px;color:var(--fg);font-size:14px;cursor:pointer;white-space:nowrap;position:relative}
-.tab:hover{color:var(--pri-h)}
-.tab.on{color:var(--pri)}
-.tab.on:after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--pri)}
+.tab{display:flex;align-items:center;gap:7px;padding:10px 12px;color:var(--mute);font-size:14px;cursor:pointer;white-space:nowrap;position:relative}
+.tab:hover{color:var(--strong)}
+.tab.on{color:var(--strong);font-weight:500}
+.tab.on:after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--strong)}
 .subtabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:0 0 16px;overflow-x:auto;scrollbar-width:none}
-.st2{position:relative;padding:10px 12px;color:var(--fg);white-space:nowrap;font-size:14px}
-.st2:hover{color:var(--pri-h)}.st2.on{color:var(--pri)}
-.st2.on:after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--pri)}
+.st2{position:relative;padding:10px 12px;color:var(--mute);white-space:nowrap;font-size:14px}
+.st2:hover{color:var(--strong)}.st2.on{color:var(--strong);font-weight:500}
+.st2.on:after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--strong)}
 .st2 .c{font-size:12px;color:var(--mute);margin-left:5px}
 .sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;align-items:stretch}
 .sgrid>.card{display:flex;flex-direction:column}
@@ -247,12 +245,12 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:auto;padding-top:20px}
 .theme-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .theme-tile{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;text-align:left;cursor:pointer}
-.theme-tile:hover{border-color:var(--pri-h)}
-.theme-tile.on{border-color:var(--pri);box-shadow:0 0 0 1px var(--pri)}
+.theme-tile:hover{border-color:var(--ctl-h)}
+.theme-tile.on{border-color:var(--strong);box-shadow:0 0 0 1px var(--strong)}
 .theme-pv{height:88px;border-radius:6px;border:1px solid var(--line);padding:16px}
 .pick{display:grid;gap:10px;margin-top:16px}
 .pick button{display:flex;gap:14px;align-items:flex-start;text-align:left;font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px;cursor:pointer;transition:border-color .2s}
-.pick button:hover:not(:disabled){border-color:var(--pri-h)}
+.pick button:hover:not(:disabled){border-color:var(--ctl-h)}
 .pick button:disabled{opacity:.5;cursor:default}
 .pick b{display:block;font-weight:600;font-size:14px}
 .pick small{display:block;color:var(--mute);font-size:13px;margin-top:3px;line-height:1.5}
@@ -260,32 +258,35 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 select{appearance:auto}
 
 /* 需要处理 */
-.att{display:flex;align-items:flex-start;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line2)}
+.att{display:flex;align-items:flex-start;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line2)}
 .att:last-child{border-bottom:0}
 .att b{font-weight:600}
-.sev{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;flex:none;margin-top:1px}
+.sev{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;flex:none}
 .sev svg{width:14px;height:14px}
-.sev.bad{background:var(--bad-bg);color:var(--bad-t)}.sev.warn{background:var(--warn-bg);color:var(--warn-t)}.sev.info{background:var(--info-bg);color:var(--info-t)}.sev.ok{background:var(--ok-bg);color:var(--ok-t)}
-.att .btn{margin-top:2px}
+.sev.bad{background:var(--bad-bg);color:var(--bad-t)}.sev.warn{background:var(--warn-bg);color:var(--warn-t)}.sev.info{background:var(--hover);color:var(--fg2)}.sev.ok{background:var(--ok-bg);color:var(--ok-t)}
+.att .btn{margin-top:2px;flex:none}
 .allok{display:flex;align-items:center;gap:12px;padding:24px 20px}
 .ipx{margin-left:8px}
 .urow{display:flex;align-items:center;gap:12px;padding:8px 0}
 .urow .nm{width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .urow .num{width:140px;text-align:right;white-space:nowrap}
 .meter{height:6px;border-radius:999px;background:var(--hover);overflow:hidden}
-.meter i{display:block;height:100%;background:var(--pri);border-radius:999px}
+.meter i{display:block;height:100%;background:var(--fg);border-radius:999px}
 .meter i.warn{background:var(--warn)}.meter i.bad{background:var(--bad)}
 .meter.big-m{margin-top:12px;height:8px}
 /* 节点概况 */
 .nh{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
 .nh>div{padding:16px 20px;border-right:1px solid var(--line);min-width:0}.nh>div:last-child{border-right:0}
-.lbl{font-size:12px;color:var(--pri);font-weight:600;letter-spacing:.04em;margin-bottom:8px}
+.lbl{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin-bottom:10px}
+.lbl svg{width:15px;height:15px;color:var(--fg2)}
+.isps{display:inline-flex;gap:12px;white-space:nowrap}.isp{display:inline-flex;align-items:center;gap:6px}
+.isp-rows{margin-top:10px;display:flex;flex-direction:column;gap:4px}
 .big{font-size:28px;font-weight:600;line-height:1.3;color:var(--strong)}
 .big small{font-size:14px;color:var(--mute);font-weight:400;margin-left:3px}
 .cbars{display:flex;gap:3px;align-items:flex-end;height:30px;margin-top:14px}
 .cbars i{flex:1;height:100%;border-radius:2px;background:var(--line)}
 .cbars i.ok{background:var(--ok)}.cbars i.warn{background:var(--warn)}.cbars i.bad{background:var(--bad)}.cbars i.idle{background:var(--idle)}
-.cbars.tb i{background:var(--pri)}
+.cbars.tb i{background:var(--fg);opacity:.85}
 .axis{display:flex;justify-content:space-between;font-size:12px;color:var(--mute);margin-top:6px}
 .list{padding-top:4px;padding-bottom:4px}
 .kv{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line2);font-size:14px;min-width:0}
@@ -298,18 +299,18 @@ select{appearance:auto}
 .notice .sp{color:var(--fg)}
 .sw{position:relative;width:44px;height:22px;border-radius:999px;border:0;padding:0;background:var(--faint);cursor:pointer;flex:none;transition:background .2s;vertical-align:middle}
 .sw:after{content:"";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 4px rgba(0,35,11,.2);transition:left .2s}
-.sw.on{background:var(--pri)}.sw.on:after{left:24px}
+.sw.on{background:var(--acc)}.sw.on:after{left:24px;background:var(--acc-fg)}
 .sw:disabled{opacity:.4;cursor:not-allowed}
 .cols-u{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:16px;align-items:start}
 .clients{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .client{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;transition:border-color .2s}
-.client:hover{border-color:var(--pri-h)}
-.cl-ic{width:34px;height:34px;border-radius:8px;background:var(--pri-bg);color:var(--pri);display:grid;place-items:center;font-weight:600;font-size:11.5px;flex:none}
+.client:hover{border-color:var(--ctl-h)}
+.cl-ic{width:34px;height:34px;border-radius:8px;background:var(--hover);color:var(--fg2);display:grid;place-items:center;font-weight:600;font-size:11.5px;flex:none}
 .share{display:flex;gap:18px;align-items:flex-start;margin-top:16px}
 .share .qr{margin-top:0}
 .waiting{display:flex;align-items:center;gap:10px;margin-top:18px;padding:10px 14px;border:1px solid var(--line);border-radius:8px;color:var(--mute);font-size:14px}
 .waiting.done{color:var(--fg);border-color:var(--ok-bd);background:var(--ok-bg)}
-.spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--pri);animation:spin .8s linear infinite;flex:none}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--strong);animation:spin .8s linear infinite;flex:none}
 @keyframes spin{to{transform:rotate(360deg)}}
 
 @media (max-width:1200px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -565,11 +566,23 @@ SVG.trash = "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6";
 SVG.search = "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3";
 SVG.traffic = "M7 17V7M7 7l-3 3M7 7l3 3M17 7v10M17 17l-3-3M17 17l3-3";
 SVG.bolt = "M13 2 3 14h9l-1 8 10-12h-9z";
+SVG.cloud = "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9z";
+SVG.activity = "M22 12h-4l-3 9L9 3l-3 9H2";
+SVG.signal = "M2 20h.01M7 20v-4M12 20v-8M17 20V8M22 20V4";
+SVG.power = "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10";
+SVG.calendar = "M3 5h18v16H3zM16 3v4M8 3v4M3 10h18";
+SVG.link = "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+SVG.route = "M6 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 9v1a5 5 0 0 1-5 5h-2a5 5 0 0 0-5 5v-1";
+SVG.globe = "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20";
+SVG.key = "M15.5 7.5 19 4M21 2l-2 2M11.4 11.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8zM15.5 7.5l3 3";
+SVG.terminal = "M4 17l6-6-6-6M12 19h8";
+SVG.shield = "M12 2 4 6v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10V6z";
+SVG.cpu = "M6 6h12v12H6zM9 9h6v6H9zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4";
 const PAGES = {
   overview: { t: "概览", icon: "grid", render: pageOverview },
   nodes: { t: "节点", icon: "server", render: pageNodes },
   users: { t: "用户", icon: "users", render: pageUsers },
-  logs: { t: "活动", icon: "log", render: pageLogs },
+  logs: { t: "活动", icon: "activity", render: pageLogs },
   settings: { t: "设置", icon: "gear", render: pageSettings },
 };
 const ALL = PAGES;
@@ -632,13 +645,28 @@ function onboarding() {
       i === cur ? a() : null)));
 }
 
-// 封锁检测结果的文字和颜色
-function chkText(s) {
+// 国内可达率：最近一次封锁检测中，国内探针连通直连端口的比例
+function reach(s) {
   const last = s.checks[0];
-  if (!last) return ["未检测", "idle"];
-  const d = last.detail.find((x) => x.port !== 22) || last.detail[0];
-  if (last.verdict === "ok") return [`国内 ${d.cn_ok}/${d.cn_tot} 可达`, "ok"];
-  return [(VERDICT[last.verdict] || [last.verdict])[0], last.verdict === "unknown" ? "idle" : last.verdict === "port_blocked" ? "warn" : "bad"];
+  if (!last) return null;
+  const d = last.detail.find((x) => x.port !== 22) || last.detail[0] || {};
+  if (!d.cn_tot) return null;
+  const pct = Math.round(d.cn_ok / d.cn_tot * 100);
+  return { pct, ok: d.cn_ok, tot: d.cn_tot, at: last.at, isp: ispList(d), cls: pct >= 80 ? "c-ok" : pct >= 50 ? "c-warn" : "c-bad" };
+}
+// 直连测试按运营商的结果：[["电信", 可达, 总数], ...]，旧记录没有分运营商时为空
+const ispList = (d) => ["电信", "联通", "移动"].filter((k) => d.isp?.[k]?.[1]).map((k) => [k, d.isp[k][0], d.isp[k][1]]);
+const ispCls = (ok, tot) => !tot ? "idle" : ok === tot ? "ok" : ok * 2 >= tot ? "warn" : "bad";
+// 表格里的紧凑显示：每家一个圆点 + 名称；没有分运营商的旧记录显示总数
+function ispCell(d) {
+  const l = ispList(d);
+  if (!l.length) return d.cn_tot ? h("span", { class: "mono" }, `国内 ${d.cn_ok}/${d.cn_tot}`) : "—";
+  return h("span", { class: "isps" }, l.map(([k, o, t]) => h("span", { class: "isp", title: `${k} ${o}/${t} 个探针可达` }, h("span", { class: "dot " + ispCls(o, t) }), k)));
+}
+function chkText(s) {
+  const r = reach(s);
+  if (!r) return ["未检测", "idle"];
+  return [`可达率 ${r.pct}%`, r.pct >= 80 ? "ok" : r.pct >= 50 ? "warn" : "bad"];
 }
 const cfIps = (s) => s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean).map((ip) => ({ ip })) : s.cf_ips;
 // 节点现在给用户走哪条线
@@ -652,33 +680,33 @@ function curLine(s) {
 
 // 需要管理员动手的事：每条写清影响和下一步
 function attention() {
-  const out = [], A = (sev, title, desc, label, fn) => out.push({ sev, title, desc, label, fn });
+  const out = [], A = (sev, title, desc, label, fn, icon) => out.push({ sev, title, desc, label, fn, icon });
   for (const s of S.servers) {
     const node = () => goHash(nodeHref(s.id));
-    if (s.status === "new") { A("info", `${s.name} 等待安装 Agent`, "在 VPS 上以 root 运行安装命令，完成后自动上线。", "安装命令", () => resetToken(s)); continue; }
+    if (s.status === "new") { A("info", `${s.name} 等待安装 Agent`, "在 VPS 上以 root 运行安装命令，完成后自动上线。", "安装命令", () => resetToken(s), "terminal"); continue; }
     if (!online(s)) {
       const via = allRelays().filter((r) => r.via_id === s.id).length;
-      A("bad", `${s.name} 已离线 ${dur(S.now - s.last_seen)}`, `Agent 停止上报心跳，通常是 VPS 关机或网络中断。${via ? `经它中转的 ${via} 条加速线路同时不可用。` : ""}`, "查看节点", node); continue;
+      A("bad", `${s.name} 已离线 ${dur(S.now - s.last_seen)}`, `Agent 停止上报心跳，通常是 VPS 关机或网络中断。${via ? `经它中转的 ${via} 条加速线路同时不可用。` : ""}`, "查看节点", node, "power"); continue;
     }
-    if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node);
+    if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
     if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
-      act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，约 1 分钟内识别新 IP"); }));
-    if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node);
-    if (agentManual(s)) A("warn", `${s.name} 的 Agent 需要手动升级`, `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s));
-    for (const r of s.relays) if (r.enabled && r.info.ok === false) A("warn", `加速线路「${s.name}-${r.name}」不可用`, r.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")));
-    for (const l of s.landings) if (l.enabled && l.info.ok === false) A("warn", `出口代理「${l.name}」不可用`, l.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")));
-    if (gpLow(s)) A("info", `${s.name} 的封锁检测额度不足`, "检测已推迟，15 分钟后自动重试；共享 IP 的节点可配置 Globalping 令牌。", "设置令牌", () => go("settings", "integrations"));
+      act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，约 1 分钟内识别新 IP"); }), "shield");
+    if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node, "alert");
+    if (agentManual(s)) A("warn", `${s.name} 的 Agent 需要手动升级`, `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s), "up");
+    for (const r of s.relays) if (r.enabled && r.info.ok === false) A("warn", `加速线路「${s.name}-${r.name}」不可用`, r.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")), "route");
+    for (const l of s.landings) if (l.enabled && l.info.ok === false) A("warn", `出口代理「${l.name}」不可用`, l.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")), "globe");
+    if (gpLow(s)) A("info", `${s.name} 的封锁检测额度不足`, "检测已推迟，15 分钟后自动重试；共享 IP 的节点可配置 Globalping 令牌。", "设置令牌", () => go("settings", "integrations"), "gauge");
   }
   for (const u of S.users) {
     if (!u.enabled) continue;
     const edit = () => editUser(u), used = usedOf(u), left = daysLeft(u);
-    if (u.blocked === "quota") { A("bad", `${u.name} 的流量已用尽`, `套餐 ${fmtBytes(u.quota)}，已自动暂停。`, "调整限额", edit); continue; }
-    if (u.blocked === "expired") { A("bad", `${u.name} 已过期`, `${fmtDate(u.expire_at)} 到期，已自动暂停。`, "续期", edit); continue; }
+    if (u.blocked === "quota") { A("bad", `${u.name} 的流量已用尽`, `套餐 ${fmtBytes(u.quota)}，已自动暂停。`, "调整限额", edit, "gauge"); continue; }
+    if (u.blocked === "expired") { A("bad", `${u.name} 已过期`, `${fmtDate(u.expire_at)} 到期，已自动暂停。`, "续期", edit, "calendar"); continue; }
     if (u.quota && used / u.quota >= 0.8) { const d = runOut(u);
-      A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit); }
-    if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit);
+      A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit, "gauge"); }
+    if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
-  if (S.servers.some((x) => x.gp_info?.bad)) A("warn", "Globalping 令牌无效", "封锁检测已改用各节点的免费额度。", "更新令牌", () => go("settings", "integrations"));
+  if (S.servers.some((x) => x.gp_info?.bad)) A("warn", "Globalping 令牌无效", "封锁检测已改用各节点的免费额度。", "更新令牌", () => go("settings", "integrations"), "key");
   const rank = { bad: 0, warn: 1, info: 2 };
   return out.sort((a, b) => rank[a.sev] - rank[b.sev]);
 }
@@ -686,20 +714,21 @@ const SEV_IC = { bad: "alert", warn: "gauge", info: "info" };
 // 节点状态表：概览和节点页共用，点一行进入节点详情
 function nodeTable(full) {
   return h("div", { class: "tw" }, h("table", { class: "ut" },
-    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
+    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针连接直连端口的结果（每小时一次）" }, "直连测试"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
       h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, full ? h("th", { class: "hide-t" }, "Agent") : null, h("th", { class: "hide-m" }, "心跳"))),
     h("tbody", {}, S.servers.map((s) => {
-      const [ct, cc] = s.status === "new" ? ["待安装", "idle"] : !online(s) ? ["离线", "bad"] : s.status === "ip_blocked" ? ["IP 受限", "warn"] : s.status === "port_blocked" ? ["端口受限", "warn"] : chkText(s), ip = cfIps(s).find((x) => x.ms);
+      const [ct, cc] = nodeSt(s), ip = cfIps(s).find((x) => x.ms), rc = online(s) ? reach(s) : null;
       const lines = s.routes.filter((r) => r.enabled && LINE_TAG[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host));
       return h("tr", { class: "go", "data-q": `${s.name} ${s.public_ip || ""}`.toLowerCase(), onclick: () => goHash(nodeHref(s.id)) },
         h("td", {}, h("a", { class: "lk", href: nodeHref(s.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, s.name), h("div", { class: "mono mute" }, s.public_ip || "—")),
         h("td", {}, pill(cc, ct)),
+        h("td", { class: "hide-m", title: rc ? `国内 ${rc.ok}/${rc.tot} 个探针可达 · ${ago(rc.at)}` : "" }, rc ? ispCell(s.checks[0].detail.find((x) => x.port !== 22) || s.checks[0].detail[0]) : h("span", { class: "mute" }, "—")),
         h("td", { class: "hide-m" }, curLine(s)),
         full ? h("td", { class: "hide-t" }, lines.length ? lines.map((r) => h("span", { class: "tag " + LINE_TAG[r.kind][1] }, LINE_TAG[r.kind][0])) : h("span", { class: "mute" }, "—")) : null,
         h("td", { class: "hide-t mono " + (ip ? msCls(ip.ms) : "mute") }, ip ? `${ip.ms} ms` : "—"),
-        h("td", { class: "hide-m nowrap" }, h("span", { class: "tag blue" }, fmtBytes(s.today))),
+        h("td", { class: "hide-m nowrap" }, fmtBytes(s.today)),
         full ? h("td", { class: "hide-t nowrap" }, fmtBytes(s.month || 0)) : null,
-        full ? h("td", { class: "hide-t mono" }, s.agent_version || "—", agentOld(s) ? h("span", { class: "tag org", style: "margin-left:6px" }, "可升级") : null) : null,
+        full ? h("td", { class: "hide-t mono" }, s.agent_version || "—", agentOld(s) ? h("span", { class: "tag", style: "margin-left:6px" }, "可升级") : null) : null,
         h("td", { class: "hide-m mute nowrap" }, s.status === "new" ? "—" : ago(s.last_seen)));
     }))));
 }
@@ -764,7 +793,7 @@ function pageOverview() {
       stat(href("users"), "users", "有效用户", [String(act1), h("small", {}, `/ ${S.users.length}`)], soon ? h("span", { class: "c-warn" }, `${soon} 个 7 天内到期`) : "无即将到期",
         S.users.length ? segbar(S.users.map((u) => [userState(u)[1], `${u.name} ${userState(u)[0]}`])) : null),
       stat(href("users"), "traffic", "今日流量", unit(fmtBytes(today)), pct == null ? `本月 ${fmtBytes(month)}` : h("span", {}, h("span", { class: pct >= 0 ? "c-ok" : "c-bad" }, `${pct >= 0 ? "↑" : "↓"} ${Math.abs(pct)}%`), ` 较昨日 · 本月 ${fmtBytes(month)}`), spk(trendDays(14).map((x) => x.bytes))),
-      stat(best ? nodeHref(best.s.id, "lines") : href("nodes"), "bolt", "CLOUDFLARE 优选", best ? [String(best.ms), h("small", {}, "ms")] : "—", best ? `${best.s.name} · ${best.ip}` : "未启用 CDN 线路",
+      stat(best ? nodeHref(best.s.id, "lines") : href("nodes"), "cloud", "Cloudflare 优选", best ? [String(best.ms), h("small", {}, "ms")] : "—", best ? `${best.s.name} · ${best.ip}` : "未启用 CDN 线路",
         S.servers.some((x) => x.cf_ips.length) ? segbar(S.servers.filter((x) => !x.custom_ips && x.cf_ips[0]?.ms).map((x) => [x.cf_ips[0].ms < 160 ? "ok" : x.cf_ips[0].ms < 230 ? "warn" : "bad", `${x.name} ${x.cf_ips[0].ms} ms`])) : null)),
     h("div", { class: "cols21" }, trendCard(),
       h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), att.length ? h("span", { class: "pill warn" }, String(att.length)) : null), attentionList(att))),
@@ -784,7 +813,7 @@ function usageList() {
 function attentionList(list) {
   if (!list.length) return h("div", { class: "allok" }, h("span", { class: "sev ok" }, ic("check")), h("div", {}, h("b", {}, "一切正常"), h("div", { class: "mute sm" }, "所有节点可用，没有需要处理的事项")));
   return h("div", {}, list.map((x) => h("div", { class: "att" },
-    h("span", { class: "sev " + x.sev }, ic(SEV_IC[x.sev])),
+    h("span", { class: "sev " + x.sev }, ic(x.icon || SEV_IC[x.sev])),
     h("div", { class: "sp", style: "min-width:0" }, h("b", {}, x.title), h("div", { class: "mute sm" }, x.desc)),
     btn(x.label, x.fn, "sm"))));
 }
@@ -847,16 +876,17 @@ function nodeOverview(s) {
   const days = nodeDays(s, 14), mx = Math.max(1, ...days.map((x) => x.bytes));
   const cls = (c) => c.verdict === "ok" ? "ok" : c.verdict === "unknown" ? "idle" : c.verdict === "port_blocked" ? "warn" : "bad";
   const health = h("div", { class: "card nh" },
-    h("div", {}, h("div", { class: "lbl" }, "连通性"),
-      h("div", { class: "big" }, d ? [String(d.cn_ok), h("small", {}, `/ ${d.cn_tot}`)] : "—"),
-      h("div", { class: "mute sm" }, last ? `国内探针可达 · ${ago(last.at)}` : "等待第一次检测"),
+    h("div", {}, h("div", { class: "lbl" }, ic("signal"), "国内直连测试"),
+      h("div", { class: "big" }, d && d.cn_tot ? [String(Math.round(d.cn_ok / d.cn_tot * 100)), h("small", {}, "% 可达")] : "—"),
+      h("div", { class: "mute sm" }, last && d?.cn_tot ? `电信、联通、移动探针 ${d.cn_ok}/${d.cn_tot} 可达 · ${ago(last.at)}` : "等待第一次检测"),
+      d && ispList(d).length ? h("div", { class: "isp-rows" }, ispList(d).map(([k, o, t]) => h("div", { class: "li sm" }, h("span", { class: "k row", style: "gap:8px" }, h("span", { class: "dot " + ispCls(o, t) }), k), h("span", { class: "v mono" }, `${o}/${t}`)))) : null,
       h("div", { class: "cbars" }, Array.from({ length: 24 }, (_, i) => { const c = checks[i - (24 - checks.length)]; return h("i", { class: c ? cls(c) : "", title: c ? `${fmtTime(c.at)} ${(VERDICT[c.verdict] || [c.verdict])[0]}` : "" }); })),
       h("div", { class: "axis" }, h("span", {}, "最近 24 次"), h("span", {}, "现在"))),
-    h("div", {}, h("div", { class: "lbl" }, "速度"),
+    h("div", {}, h("div", { class: "lbl" }, ic("cloud"), "Cloudflare 优选"),
       h("div", { class: "big" }, best ? [String(best.ms), h("small", {}, "ms")] : "—"),
       h("div", { class: "mute sm" }, best ? "国内三网探针 · 近 6 次测速中位数" : !s.cf_host ? "未设置 CDN 域名" : "测速中"),
       h("div", { style: "margin-top:12px" }, ip.slice(0, 3).map((x) => h("div", { class: "li sm" }, h("span", { class: "k mono" }, x.ip), x.ms ? h("span", { class: "v mono " + msCls(x.ms) }, `${x.ms} ms`) : null)))),
-    h("div", {}, h("div", { class: "lbl" }, "流量"),
+    h("div", {}, h("div", { class: "lbl" }, ic("traffic"), "流量"),
       h("div", { class: "big" }, fmtBytes(s.today).split(" ")[0], h("small", {}, `${fmtBytes(s.today).split(" ")[1] || ""} 今日`)),
       h("div", { class: "mute sm" }, `本月 ${fmtBytes(s.month || 0)} · ${s.month_users || 0} 个用户在用`),
       h("div", { class: "cbars tb" }, days.map((x) => h("i", { style: `height:${Math.max(4, x.bytes / mx * 100)}%`, title: `${x.day.slice(5)} ${fmtBytes(x.bytes)}` }))),
@@ -945,9 +975,9 @@ function nodeActivity(s) {
   const evs = S.events.filter((e) => e.server_id === s.id);
   return h("div", { class: "cols2" },
     card("封锁检测记录", h("span", { class: "mute sm" }, "每小时一次"),
-      s.checks.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "时间"), h("th", {}, "结果"), h("th", {}, "国内"), h("th", { class: "hide-m" }, "海外"))),
+      s.checks.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "时间"), h("th", {}, "结果"), h("th", {}, "国内直连（电信 / 联通 / 移动）"), h("th", { class: "hide-m" }, "海外"))),
         h("tbody", {}, s.checks.map((c) => { const d = c.detail.find((x) => x.port !== 22) || c.detail[0] || {}; const [t, k] = VERDICT[c.verdict] || [c.verdict, "idle"];
-          return h("tr", {}, h("td", { class: "mono mute nowrap" }, fmtTime(c.at)), h("td", {}, pill(k, t)), h("td", { class: "mono" }, d.cn_tot ? `${d.cn_ok}/${d.cn_tot}` : "—"), h("td", { class: "mono hide-m" }, d.in_tot ? `${d.in_ok}/${d.in_tot}` : "—")); }))))
+          return h("tr", {}, h("td", { class: "mono mute nowrap" }, fmtTime(c.at)), h("td", {}, pill(k, t)), h("td", {}, ispList(d).length ? h("span", { class: "mono" }, ispList(d).map(([k, o, t]) => `${k} ${o}/${t}`).join(" · ")) : h("span", { class: "mono" }, d.cn_tot ? `${d.cn_ok}/${d.cn_tot}` : "—")), h("td", { class: "mono hide-m" }, d.in_tot ? `${d.in_ok}/${d.in_tot}` : "—")); }))))
       : h("div", { class: "empty" }, "还没有检测记录")),
     card("事件", h("a", { class: "btn ghost sm", href: href("logs", null, { node: s.id }) }, "全部 →"), evList(evs.slice(0, 12), true)));
 }
@@ -1153,17 +1183,17 @@ function pageUsers() {
       return h("tr", { class: "go", "data-q": u.name.toLowerCase(), onclick: () => goHash(userHref(u.id)) },
         h("td", { class: "ops" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:2px" },
           h("button", { class: "ib", title: "分享订阅", "aria-label": "分享订阅", onclick: stop(() => shareDialog(u)) }, ic("qr")),
-          h("button", { class: "ib", title: "复制订阅链接", "aria-label": "复制订阅链接", onclick: stop(() => copy(subUrl(u))) }, ic("copy")),
+          h("button", { class: "ib", title: "复制订阅链接", "aria-label": "复制订阅链接", onclick: stop(() => copy(subUrl(u))) }, ic("link")),
           h("button", { class: "ib", title: "编辑", "aria-label": "编辑", onclick: stop(() => editUser(u)) }, ic("edit")),
           h("button", { class: "ib danger", title: "删除", "aria-label": "删除", onclick: stop(() => confirmDlg("删除用户", `删除用户「${u.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/users/${u.id}`); await refresh(); })) }, ic("trash")))),
         h("td", { onclick: (e) => e.stopPropagation() }, sw(!!u.enabled, async () => { await api("PATCH", `/api/users/${u.id}`, { enabled: !u.enabled }); await refresh(); toast(u.enabled ? "已停用" : "已启用"); })),
         h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "avatar" }, (u.name || "?").slice(0, 1).toUpperCase()),
           h("div", {}, h("a", { class: "lk", href: userHref(u.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, u.name), h("div", { class: "mute sm nowrap" }, `今日 ${fmtBytes(u.today)}`)))),
         h("td", { class: "hide-m" }, pill(sc, stT)),
-        h("td", { class: "hide-t" }, nr || nl ? [nr ? h("span", { class: "tag blue" }, `加速 ${nr}`) : null, nl ? h("span", { class: "tag pur" }, `出口 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-t" }, nr || nl ? [nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
         h("td", {}, h("div", { class: "nowrap" }, fmtBytes(used), h("span", { class: "mute" }, u.quota ? ` / ${fmtBytes(u.quota)}` : " / ∞")),
           h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${u.quota ? pct : 0}%` }))),
-        h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag grn" }, "长期")));
+        h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag" }, "长期有效")));
     }))));
   return h("div", { class: "stack" }, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("新建用户", addUser, "pri", "plus"), h("span", { class: "sp" }), searchBox("搜索用户", tbl)), tbl));
 }

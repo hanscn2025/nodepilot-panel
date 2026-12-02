@@ -205,6 +205,18 @@ class RankTest(unittest.TestCase):
         self.assertEqual(state["cfscore"]["9.9.9.9"]["ms"], 121)
 
 
+class IspTest(unittest.TestCase):
+    def test_isp_stats(self):
+        d = {"results": [
+            {"probe": {"asn": 4134}, "result": {"status": "finished", "stats": {"loss": 0}}},
+            {"probe": {"asn": 4134}, "result": {"status": "finished", "stats": {"loss": 100}}},
+            {"probe": {"asn": 4837}, "result": {"status": "finished", "stats": {"loss": 33}}},
+            {"probe": {"asn": 9808}, "result": {"status": "failed"}},
+            {"probe": {"asn": 56040}, "result": {"status": "finished", "stats": {"loss": 0}}},
+        ]}
+        self.assertEqual(agent.isp_stats(d), {"电信": [1, 2], "联通": [1, 1], "移动": [1, 1]}, "按 ASN 归到三家运营商，未完成的不算")
+
+
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
         with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:

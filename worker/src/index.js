@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.21.1";
+const PANEL_VERSION = "0.22.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -1126,6 +1126,9 @@ async function agentCheck(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const res = (Array.isArray(b.results) ? b.results : []).slice(0, 10).map((x) => ({
     port: +x.port, cn_ok: +x.cn_ok || 0, cn_tot: +x.cn_tot || 0, in_ok: +x.in_ok || 0, in_tot: +x.in_tot || 0,
+    // 按运营商的直连测试结果：{"电信": [可达, 总数], ...}
+    isp: Object.fromEntries(Object.entries(x.isp && typeof x.isp === "object" ? x.isp : {}).filter(([k, v]) => ["电信", "联通", "移动", "其他"].includes(k) && Array.isArray(v))
+      .map(([k, v]) => [k, [Math.max(0, +v[0] || 0), Math.max(0, +v[1] || 0)]])),
   }));
   res.forEach((x) => (x.verdict = portVerdict(x)));
   const reality = await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND kind='reality'").bind(s.id).first();

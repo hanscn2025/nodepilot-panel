@@ -148,6 +148,15 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
+test("直连测试按运营商保存：电信 / 联通 / 移动分开，非法字段丢弃", async () => {
+  const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
+  const isp = { "电信": [4, 4], "联通": [2, 3], "移动": [3, 3], "黑客": [1, 1] };
+  await call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: 10, cn_tot: 10, in_ok: 8, in_tot: 8, isp }, { port, cn_ok: 9, cn_tot: 10, in_ok: 8, in_tot: 8, isp }] }, { auth: false, agent: srvToken });
+  const d = (await state()).servers[0].checks[0].detail.find((x) => x.port === port);
+  assert.deepEqual(d.isp, { "电信": [4, 4], "联通": [2, 3], "移动": [3, 3] });
+});
+
 test("加速线路：转发服务固定直连端口；机场订阅只出现在 Clash 里", async () => {
   // 第三方转发
   assert.equal((await api("POST", `/api/servers/${srvId}/relays`, { entry: "bad entry" })).status, 400);

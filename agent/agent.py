@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.16.2"
+VERSION = "0.17.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -645,6 +645,28 @@ def gp_result(mid, kind="ping"):
     return None
 
 
+# 国内三大运营商的主要 ASN；直连测试按运营商分别挑探针、分别统计
+ISP = {4134: "电信", 4809: "电信", 4812: "电信", 4837: "联通", 9929: "联通", 17621: "联通", 17816: "联通",
+       9808: "移动", 56040: "移动", 56041: "移动", 56044: "移动", 24400: "移动", 58453: "移动"}
+CN_ISP = [{"asn": 4134, "limit": 4}, {"asn": 4837, "limit": 3}, {"asn": 9808, "limit": 3}]
+
+
+def isp_stats(d):
+    """按运营商统计：{"电信": [可达, 总数], ...}"""
+    out = {}
+    for r in (d or {}).get("results", []):
+        x = r.get("result", {})
+        if x.get("status") != "finished":
+            continue
+        k = ISP.get(r.get("probe", {}).get("asn"), "其他")
+        e = out.setdefault(k, [0, 0])
+        e[1] += 1
+        st = x.get("stats") or {}
+        if st.get("loss") is not None and st["loss"] < 100:
+            e[0] += 1
+    return out
+
+
 def ping_stats(d):
     ok = tot = 0
     for r in (d or {}).get("results", []):
@@ -665,11 +687,13 @@ def do_check(panel, token, state, ip):
     if not gp_pick(CHECK_COST):
         log(f"被墙检测：Globalping 额度不够，{GP_RETRY // 60} 分钟后再试")
         return False
-    cn = [{"country": "CN", "limit": 10}]
+    cn = CN_ISP
     intl = [{"magic": "HK", "limit": 2}, {"magic": "JP", "limit": 2}, {"magic": "SG", "limit": 2}, {"magic": "US", "limit": 2}]
     ports = [22, reality["port"]]
-    ctrl = gp_start("www.baidu.com", 443, cn)
-    ids = {p: (gp_start(ip, p, cn), gp_start(ip, p, intl)) for p in ports}
+    ctrl = gp_start("www.baidu.com", 443, [{"country": "CN", "limit": 10}])
+    # 按运营商挑不到足够探针时，退回到不分运营商的国内探针
+    cn_start = lambda p: gp_start(ip, p, cn) or gp_start(ip, p, [{"country": "CN", "limit": 10}])
+    ids = {p: (cn_start(p), gp_start(ip, p, intl)) for p in ports}
     if not ctrl or not all(a and b for a, b in ids.values()):
         log(f"被墙检测：Globalping 拒绝了请求（可能额度用完），{GP_RETRY // 60} 分钟后再试")
         GP_STAT["low_at"] = int(time.time())
@@ -677,9 +701,10 @@ def do_check(panel, token, state, ip):
     c_ok, c_tot = ping_stats(gp_result(ctrl))
     results = []
     for p, (a, b) in ids.items():
-        cn_ok, cn_tot = ping_stats(gp_result(a))
+        da = gp_result(a)
+        cn_ok, cn_tot = ping_stats(da)
         in_ok, in_tot = ping_stats(gp_result(b))
-        results.append({"port": p, "cn_ok": cn_ok, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot})
+        results.append({"port": p, "cn_ok": cn_ok, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot, "isp": isp_stats(da)})
     st, b = http("POST", panel + "/api/agent/check", {"results": results, "ctrl_ok": c_ok, "ctrl_tot": c_tot},
                  {"authorization": "Bearer " + token})
     v = json.loads(b).get("verdict") if st == 200 else f"上报失败 {st}"
