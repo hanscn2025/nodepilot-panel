@@ -93,12 +93,56 @@ function parseEntry(str) {
   if (!m || +m[2] < 1 || +m[2] > 65535) return null;
   return { host: m[1].toLowerCase(), port: +m[2] };
 }
+// 机场订阅（做链式代理的前置）：校验链接和筛选，试拉一次数节点。拉不到也允许保存（有的机场挡 Cloudflare 的 IP）
+function airportInput(body, x = {}) {
+  const url = body.sub_url != null ? String(body.sub_url).trim() : x.sub_url;
+  if (!/^https?:\/\/[^\s]{4,}$/i.test(url || "") || url.length > 800) return { err: "机场订阅链接不对" };
+  const filter = body.filter != null ? String(body.filter).trim().slice(0, 100) : x.filter || "";
+  if (filter) {
+    if (/\(\?[=!<]/.test(filter)) return { err: "筛选不支持 (?= (?! (?< 写法" };
+    try { new RegExp(filter, "i"); } catch { return { err: "筛选写法不对，例如：香港|HK" }; }
+  }
+  return { url, filter };
+}
+async function probeAirport(url, filter) {
+  const at = now();
+  try {
+    const r = await fetch(url, { headers: { "user-agent": "clash.meta" }, signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return { ok: false, err: `订阅返回 ${r.status}`, at };
+    let t = await r.text(), names = [];
+    if (/^\s*proxies\s*:/m.test(t)) {
+      names = [...t.matchAll(/^\s*-\s*\{?\s*name\s*:\s*["']?([^"',}\r\n]+)/gm)].map((m) => m[1].trim());
+    } else {
+      try { const d = new TextDecoder().decode(Uint8Array.from(atob(t.replace(/\s+/g, "")), (c) => c.charCodeAt(0))); if (d.includes("://")) t = d; } catch {}
+      names = t.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[a-z0-9]+:\/\//i.test(l))
+        .map((l) => { const i = l.indexOf("#"); try { return i < 0 ? "" : decodeURIComponent(l.slice(i + 1)); } catch { return l.slice(i + 1); } });
+    }
+    if (!names.length) return { ok: false, err: "没认出节点，检查链接是否正确", at };
+    const re = filter ? new RegExp(filter, "i") : null;
+    const matched = re ? names.filter((n) => re.test(n)).length : names.length;
+    return { ok: matched > 0, total: names.length, matched, err: matched ? "" : "筛选后没有节点", at };
+  } catch (e) {
+    return { ok: false, err: e?.name === "TimeoutError" ? "拉取订阅超时" : "拉取订阅失败", at };
+  }
+}
+// 机场前置要用落地的 Shadowsocks 入站：没开就打开
+async function ensureSs(env, s) {
+  const ss = await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND kind='ss'").bind(s.id).first();
+  if (!ss) return false;
+  if (!ss.enabled) {
+    await env.DB.batch([env.DB.prepare("UPDATE routes SET enabled=1 WHERE id=?").bind(ss.id),
+      env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(s.id)]);
+    await event(env, s.id, "打开了链式落地（Shadowsocks），供机场前置使用");
+  }
+  return true;
+}
+
 // 落地的直连端口或 IP 变了：让做中转的节点重新生成转发配置
 async function bumpVias(env, landingId) {
   await env.DB.prepare("UPDATE servers SET version=version+1 WHERE id IN (SELECT via_id FROM relays WHERE server_id=? AND via_id IS NOT NULL)").bind(landingId).run();
 }
 async function hasThirdParty(env, landingId) {
-  return !!(await env.DB.prepare("SELECT id FROM relays WHERE server_id=? AND via_id IS NULL AND enabled=1 LIMIT 1").bind(landingId).first());
+  return !!(await env.DB.prepare("SELECT id FROM relays WHERE server_id=? AND via_id IS NULL AND sub_url='' AND enabled=1 LIMIT 1").bind(landingId).first());
 }
 // 每个用户、每个落地派生一个独立 UUID：节点连的是同一个入站，xray 按这个 UUID 决定从哪个落地出去
 async function landUuid(u, l) {
@@ -189,7 +233,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "8";
+const SCHEMA_V = "9";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -198,6 +242,7 @@ const ADD_COLS = [
   ["servers", "alerts TEXT NOT NULL DEFAULT '{}'"], ["servers", "target_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "target_extra TEXT NOT NULL DEFAULT ''"],
   ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"],
+  ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -481,7 +526,18 @@ async function admin(req, env, url) {
     const s = await env.DB.prepare("SELECT id, name FROM servers WHERE id=?").bind(+r[1]).first();
     if (!s) return bad("没有这个节点", 404);
     const n = (await env.DB.prepare("SELECT COUNT(*) c FROM relays WHERE server_id=?").bind(s.id).first()).c;
-    if (n >= 20) return bad("最多 20 个中转入口");
+    if (n >= 20) return bad("一个节点最多 20 条加速线路");
+    if (body.sub_url != null) {
+      const a = airportInput(body);
+      if (a.err) return bad(a.err);
+      if (!(await ensureSs(env, s))) return bad("节点还没准备好，等节点上线后再试");
+      const name = String(body.name || "").trim().slice(0, 30) || "机场中转";
+      const info = await probeAirport(a.url, a.filter);
+      await env.DB.prepare("INSERT INTO relays (server_id,via_id,name,host,port,all_users,user_ids,info,sub_url,filter,created_at) VALUES (?,NULL,?,'',0,?,?,?,?,?,?)")
+        .bind(s.id, name, body.all_users === false ? 0 : 1, JSON.stringify(idList(body.user_ids)), JSON.stringify(info), a.url, a.filter, now()).run();
+      await event(env, s.id, `添加加速线路「${name}」：机场订阅做前置${info.ok ? `（${info.matched} 个节点可用）` : `（${info.err}）`}`);
+      return json({ ok: true, info });
+    }
     let via = null, host = "", port = 0;
     if (body.via_id) {
       via = await env.DB.prepare("SELECT * FROM servers WHERE id=?").bind(+body.via_id).first();
@@ -501,18 +557,33 @@ async function admin(req, env, url) {
       env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_relays"]), s.id)];
     if (via) st.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(via.id));
     await env.DB.batch(st);
-    await event(env, s.id, via ? `添加中转入口「${name}」：经节点「${via.name}」端口 ${port}` : `添加中转入口「${name}」：${host}:${port}（第三方，直连端口已固定）`);
+    await event(env, s.id, via ? `添加加速线路「${name}」：经节点「${via.name}」端口 ${port}` : `添加加速线路「${name}」：${host}:${port}（第三方，直连端口已固定）`);
     return json({ ok: true });
   }
   if ((r = p.match(/^\/api\/relays\/(\d+)$/))) {
     const x = await env.DB.prepare("SELECT * FROM relays WHERE id=?").bind(+r[1]).first();
-    if (!x) return bad("没有这个中转入口", 404);
+    if (!x) return bad("没有这条加速线路", 404);
     const bump = [env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_relays"]), x.server_id)];
     if (x.via_id) bump.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(x.via_id));
     if (m === "DELETE") {
       await env.DB.batch([env.DB.prepare("DELETE FROM relays WHERE id=?").bind(x.id), ...bump]);
-      await event(env, x.server_id, `删除中转入口「${x.name}」`);
+      await event(env, x.server_id, `删除加速线路「${x.name}」`);
       return json({ ok: true });
+    }
+    if (m === "PATCH" && x.sub_url) {
+      const a = airportInput(body, x);
+      if (a.err) return bad(a.err);
+      const name = body.name != null ? String(body.name).trim().slice(0, 30) || x.name : x.name;
+      const on = body.enabled == null ? x.enabled : body.enabled ? 1 : 0;
+      const all = body.all_users == null ? x.all_users : body.all_users ? 1 : 0;
+      const uids = body.user_ids != null ? JSON.stringify(idList(body.user_ids)) : x.user_ids;
+      const reprobe = body.probe || a.url !== x.sub_url || a.filter !== x.filter;
+      const info = reprobe ? JSON.stringify(await probeAirport(a.url, a.filter)) : x.info;
+      await env.DB.prepare("UPDATE relays SET name=?,enabled=?,all_users=?,user_ids=?,sub_url=?,filter=?,info=? WHERE id=?")
+        .bind(name, on, all, uids, a.url, a.filter, info, x.id).run();
+      if (on && !x.enabled) await ensureSs(env, { id: x.server_id });
+      if (on !== x.enabled) await event(env, x.server_id, `${on ? "启用" : "停用"}加速线路「${name}」`);
+      return json({ ok: true, info: JSON.parse(info) });
     }
     if (m === "PATCH") {
       const name = body.name != null ? String(body.name).trim().slice(0, 30) || x.name : x.name;
@@ -524,7 +595,7 @@ async function admin(req, env, url) {
       const changed = on !== x.enabled || host !== x.host || port !== x.port;
       await env.DB.batch([env.DB.prepare("UPDATE relays SET name=?,enabled=?,host=?,port=?,all_users=?,user_ids=?,info=? WHERE id=?")
         .bind(name, on, host, port, all, uids, changed ? "{}" : x.info, x.id), ...(changed ? bump : [])]);
-      if (changed) await event(env, x.server_id, on !== x.enabled ? `${on ? "启用" : "停用"}中转入口「${name}」` : `修改中转入口「${name}」：${host}:${port}`);
+      if (changed) await event(env, x.server_id, on !== x.enabled ? `${on ? "启用" : "停用"}加速线路「${name}」` : `修改加速线路「${name}」：${host}:${port}`);
       return json({ ok: true });
     }
   }
@@ -820,8 +891,8 @@ async function agentHello(req, env, s) {
       const info = { ok: !!y.ok, ms: Math.round(+y.ms || 0), err: String(y.err || "").slice(0, 120), at: +y.at || now() };
       if (info.at === old.at) continue;
       await env.DB.prepare("UPDATE relays SET info=? WHERE id=?").bind(JSON.stringify(info), x.id).run();
-      if (old.ok === true && !info.ok) await event(env, s.id, `中转入口「${x.name}」不通：${info.err || "连接失败"}`, true);
-      else if (old.ok === false && info.ok) await event(env, s.id, `中转入口「${x.name}」已恢复`, true);
+      if (old.ok === true && !info.ok) await event(env, s.id, `加速线路「${x.name}」不通：${info.err || "连接失败"}`, true);
+      else if (old.ok === false && info.ok) await event(env, s.id, `加速线路「${x.name}」已恢复`, true);
     }
   }
 
@@ -850,7 +921,7 @@ async function agentHello(req, env, s) {
       WHERE r.via_id=? AND r.enabled=1 AND s.public_ip IS NOT NULL`).bind(s.id).all()).results;
     // 本节点是落地：经各中转入口做 TLS 握手，检查整条链路
     const relay_checks = (await env.DB.prepare(`SELECT r.id, CASE WHEN r.via_id IS NULL THEN r.host ELSE v.public_ip END AS host, r.port FROM relays r
-      LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1`).bind(s.id).all()).results.filter((x) => x.host);
+      LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 AND r.sub_url=''`).bind(s.id).all()).results.filter((x) => x.host);
     out.config = { version: cur.version, cf_host: srv.cf_host, target_extra: srv.target_extra.split(/\s+/).filter(Boolean), routes: routes.map((r) => ({ ...r, params: JSON.parse(r.params) })), users,
       lands: lands.map(({ salt, user_ids, ...l }) => l), relays_in, relay_checks };
   }
@@ -970,7 +1041,7 @@ async function nodeList(env, u) {
   for (const s of servers) {
     const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
     const by = (k) => routes.find((r) => r.kind === k);
-    const re = by("reality"), hy = by("hy2"), cf = by("cf"), ws = by("cfws");
+    const re = by("reality"), hy = by("hy2"), cf = by("cf"), ws = by("cfws"), ssr = by("ss");
     const direct = [], viaCf = [];
     if (re && s.public_ip) {
       const p = JSON.parse(re.params);
@@ -997,7 +1068,14 @@ async function nodeList(env, u) {
     const rels = (await env.DB.prepare("SELECT r.*, v.public_ip AS vip FROM relays r LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 ORDER BY r.id").bind(s.id).all()).results.filter((r) => relayFor(r, u.id));
     const rn = direct.find((n) => n.t === "reality");
     const viaRelay = [];
-    if (rn) for (const r of rels) { const host = r.via_id ? r.vip : r.host; if (host && r.port) viaRelay.push({ ...rn, name: `${s.name}-${r.name}`, server: host, port: r.port }); }
+    if (rn) for (const r of rels.filter((x) => !x.sub_url)) { const host = r.via_id ? r.vip : r.host; if (host && r.port) viaRelay.push({ ...rn, name: `${s.name}-${r.name}`, server: host, port: r.port }); }
+    // 机场前置：只有 Clash（mihomo）能表达。客户端先连机场节点（provider 里挑最快的），再经 Shadowsocks 到本节点
+    const viaChain = [];
+    if (ssr && s.public_ip) for (const r of rels.filter((x) => x.sub_url)) {
+      const p = JSON.parse(ssr.params);
+      viaChain.push({ t: "chain", name: `${s.name}-${r.name}`, server: s.public_ip, port: ssr.port, method: p.method, key: p.key,
+        group: `✈️ ${s.name}-${r.name} 前置`, pid: `air${r.id}`, url: r.sub_url, filter: r.filter });
+    }
     const lands = (await env.DB.prepare("SELECT * FROM landings WHERE server_id=? AND enabled=1 ORDER BY id").bind(s.id).all()).results.filter((l) => landFor(l, u.id));
     const viaLand = [];
     const entry = blocked ? (viaRelay.length ? [viaRelay[0]] : viaCf.filter((n) => n.server === viaCf[0]?.server)) : direct.filter((n) => n.t === "reality");
@@ -1005,8 +1083,8 @@ async function nodeList(env, u) {
       const id = await landUuid(u, l);
       for (const n of entry) viaLand.push({ ...n, uuid: id, land: l.name, name: l.name });
     }
-    if (blocked) head.push(...viaRelay, ...viaCf, ...viaLand);   // IP 受限：中转 → CDN
-    else { head.push(...direct, ...viaRelay, ...viaLand); tail.push(...viaCf); }  // 正常：直连 → 中转 → 出口代理 → CDN
+    if (blocked) head.push(...viaRelay, ...viaChain, ...viaCf, ...viaLand);   // IP 受限：中转 → 机场前置 → CDN
+    else { head.push(...direct, ...viaRelay, ...viaChain, ...viaLand); tail.push(...viaCf); }  // 正常：直连 → 中转 → 出口代理 → CDN
   }
   return [...head, ...tail];
 }
@@ -1035,6 +1113,8 @@ function clashProxies(nodes) {
       "skip-cert-verify": true, fingerprint: n.pin.replace(/:/g, "").toLowerCase() });
     else if (n.t === "ws") ps.push({ name: n.name, type: "vless", server: n.server, port: n.port, uuid: n.uuid, udp: true, tls: true,
       servername: n.host, "client-fingerprint": "chrome", network: "ws", "ws-opts": { path: n.path, headers: { Host: n.host } } });
+    else if (n.t === "chain") ps.push({ name: n.name, type: "ss", server: n.server, port: n.port, cipher: n.method, password: n.key, udp: true,
+      "dialer-proxy": n.group });
   }
   return ps;
 }
@@ -1047,6 +1127,7 @@ function asClash(nodes, subUrl) {
   const j = (o) => JSON.stringify(o);  // JSON 是合法的 YAML（流式写法）
   const HC = "https://www.gstatic.com/generate_204";
   const lands = landNames(nodes), normal = nodes.some((n) => !n.land);
+  const chains = nodes.filter((n) => n.t === "chain");
   return [
     "# NodePilot 生成，请勿手改（下次更新订阅会覆盖）",
     "mixed-port: 7890", "allow-lan: false", "mode: rule", "log-level: warning", "ipv6: false",
@@ -1059,9 +1140,14 @@ function asClash(nodes, subUrl) {
     "proxy-providers:",
     "  NodePilot: " + j({ type: "http", url: subUrl + "?format=clash-proxies", interval: 3600, path: "./proxy_providers/nodepilot.yaml",
       "health-check": { enable: true, url: "https://www.gstatic.com/generate_204", interval: 300 } }),
+    // 机场订阅：客户端自己拉，按名字筛选；机场换节点不用改这里
+    ...chains.map((c) => `  ${c.pid}: ` + j({ type: "http", url: c.url, interval: 3600, path: `./proxy_providers/${c.pid}.yaml`,
+      ...(c.filter ? { filter: "(?i)" + c.filter } : {}), "health-check": { enable: true, url: HC, interval: 600 } })),
     "proxy-groups:",
     "  - " + j({ name: "🚀 节点选择", type: "select", proxies: [...(normal ? ["♻️ 自动选择"] : []), "DIRECT"], use: ["NodePilot"] }),
     ...(normal ? ["  - " + j({ name: "♻️ 自动选择", type: "url-test", url: HC, interval: 300, tolerance: 50, use: ["NodePilot"], ...(lands.length ? { "exclude-filter": "^(" + lands.map(reEsc).join("|") + ")$" } : {}) })] : []),
+    // 链式节点的前置：机场里最快的节点（不放进节点选择，免得流量直接从机场出去）
+    ...chains.map((c) => "  - " + j({ name: c.group, type: "url-test", url: HC, interval: 600, tolerance: 50, use: [c.pid] })),
     "rules:",
     "  - GEOIP,private,DIRECT,no-resolve",
     "  - GEOSITE,cn,DIRECT",

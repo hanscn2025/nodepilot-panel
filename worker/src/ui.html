@@ -196,6 +196,13 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .seg button{font:inherit;font-size:13px;height:30px;padding:0 14px;border:0;border-radius:6px;background:none;color:var(--mute);cursor:pointer}
 .seg button.on{background:var(--hover);color:var(--strong);font-weight:500}
 .seg button:disabled{opacity:.4;cursor:default}
+.pick{display:grid;gap:10px;margin-top:14px}
+.pick button{display:flex;gap:14px;align-items:flex-start;text-align:left;font:inherit;color:var(--fg);background:var(--input);border:1px solid var(--ctl);border-radius:10px;padding:14px 16px;cursor:pointer}
+.pick button:hover:not(:disabled){border-color:var(--ctl-h);background:var(--hover)}
+.pick button:disabled{opacity:.5;cursor:default}
+.pick b{display:block;font-weight:600;font-size:14px}
+.pick small{display:block;color:var(--mute);font-size:12.5px;margin-top:3px;line-height:1.5}
+.pick .tag{margin-left:6px;font-size:11.5px;color:var(--ok);font-weight:500}
 select{appearance:auto}
 .mob{display:none}
 @media (max-width:1100px){.hide-t{display:none}.node-g{grid-template-columns:1fr}.node-g>section{border-right:0;border-bottom:1px solid var(--line)}.node-g>section:last-child{border-bottom:0}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.cols2{grid-template-columns:1fr}}
@@ -392,13 +399,18 @@ const PROTO = {
 const online = (s) => s.last_seen && S.now - s.last_seen < 120000;
 const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
 const allRelays = () => S.servers.flatMap((s) => s.relays.map((r) => ({ ...r, landing: s })));
-const relayEntry = (r) => r.entry_host ? `${r.entry_host}:${r.port}` : `（等待 ${r.via_name} 上报 IP）:${r.port}`;
-const relayUsers = (r) => r.all_users ? "全部用户" : S.users.filter((u) => r.user_ids.includes(u.id)).map((u) => u.name).join("、") || "未分配";
-function relayPill(r) {
-  if (!r.enabled) return pill("idle", "已停用");
-  if (r.info.ok == null) return pill("idle", "检测中");
-  return r.info.ok ? pill("ok", `${r.info.ms} ms`) : pill("bad", r.info.err || "不通");
+const relayEntry = (r) => r.sub_url ? (r.info.total ? `机场 · ${r.info.matched} / ${r.info.total} 个节点` : "机场订阅")
+  : r.entry_host ? `${r.entry_host}:${r.port}` : `（等待 ${r.via_name} 上报 IP）:${r.port}`;
+const relayKind = (r) => r.sub_url ? "机场订阅" : r.via_id ? `节点「${r.via_name}」` : "转发服务";
+// 状态文字和颜色：转发类看链路延迟，机场看订阅能否拉到节点
+function relayStatus(r, s) {
+  if (!r.enabled) return ["已停用", "idle"];
+  if (r.info.ok == null) return [r.sub_url || online(s) ? "检测中" : "—", "idle"];
+  if (r.sub_url) return r.info.ok ? [`${r.info.matched} 个节点`, "ok"] : [r.info.err || "不可用", "bad"];
+  return r.info.ok ? [`${r.info.ms} ms`, "ok"] : [r.info.err || "不通", "bad"];
 }
+const relayUsers = (r) => r.all_users ? "全部用户" : S.users.filter((u) => r.user_ids.includes(u.id)).map((u) => u.name).join("、") || "未分配";
+function relayPill(r) { const [t, c] = relayStatus(r, r.landing); return pill(c, t); }
 const allLands = () => S.servers.flatMap((s) => s.landings.map((l) => ({ ...l, label: `${s.name} · ${l.name}` })));
 const userLands = (u) => allLands().filter((l) => l.user_ids.includes(u.id));
 const userState = (u) => !u.enabled ? ["已停用", "idle"] : u.blocked === "quota" ? ["流量用尽", "bad"] : u.blocked === "expired" ? ["已过期", "bad"] : ["正常", "ok"];
@@ -423,7 +435,7 @@ const PAGES = {
   overview: { t: "概览", icon: "grid", render: pageOverview },
   nodes: { t: "节点", icon: "server", render: pageNodes, cnt: () => S.servers.length },
   users: { t: "用户", icon: "users", render: pageUsers, cnt: () => S.users.length },
-  relays: { t: "中转入口", icon: "relay", render: pageRelays, cnt: () => allRelays().length || null },
+  relays: { t: "加速线路", icon: "relay", render: pageRelays, cnt: () => allRelays().length || null },
   exits: { t: "出口代理", icon: "exit", render: pageExits, cnt: () => allLands().length || null },
   logs: { t: "事件日志", icon: "log", render: pageLogs },
 };
@@ -556,7 +568,7 @@ function nodeCard(s) {
         !isNew && ["立即优选 CF IP", actn("optimize", "已安排，几分钟内更新")],
         !isNew && ["更换直连端口", () => confirmDlg("更换直连端口", "直连线路换一个随机端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); })],
         !!re?.enabled && ["Reality 目标站", () => targetDialog(s)],
-        ["中转入口", () => relayDialog(s)],
+        ["加速线路", () => relayDialog(s)],
         ["出口代理", () => landDialog(s)],
         !!ss?.enabled && ["链式落地（Shadowsocks）", () => ssDialog(s, ss)],
         "-",
@@ -578,8 +590,7 @@ function nodeCard(s) {
         h("section", {}, h("div", { class: "sec-t" }, "运行状况"),
           row("封锁检测", chk, chkC),
           !!re?.enabled && h("div", { class: "li" }, h("span", { class: "k" }, "Reality 目标站"), h("span", { class: "v" }, re.params?.sni || "—", s.target_info?.current && !s.target_info.current.ok ? targetPill(s) : null)),
-          s.relays.map((r) => row("中转 · " + r.name, !r.enabled ? "已停用" : r.info.ok == null ? (online(s) ? "检测中" : "—") : r.info.ok ? `${r.info.ms} ms` : (r.info.err || "不通"),
-            !r.enabled || r.info.ok == null ? "" : r.info.ok ? "c-ok" : "c-bad")),
+          s.relays.map((r) => { const [t, c] = relayStatus(r, s); return row("加速 · " + r.name, t, c === "ok" ? "c-ok" : c === "bad" ? "c-bad" : ""); }),
           s.landings.map((l) => row("出口 · " + l.name, !l.enabled ? "已停用" : l.info.ok == null ? (online(s) ? "检测中" : "—") : l.info.ok ? `${l.info.ms} ms` : (l.info.err || "不可用"),
             !l.enabled || l.info.ok == null ? "" : l.info.ok ? msCls(l.info.ms) === "c-bad" ? "c-warn" : "c-ok" : "c-bad")),
           row("今日 / 累计流量", `${fmtBytes(s.today)} / ${fmtBytes(s.up + s.down)}`)),
@@ -590,62 +601,86 @@ function nodeCard(s) {
       h("div", { style: "margin-top:6px" }, `DNS：${s.cf_host} A 记录指向 ${s.public_ip || "VPS IP"}，开启代理（橙色云）。SSL/TLS：为该域名设置“完全”模式。安全组放行端口 ${cf.port}。`)));
 }
 
-/* 中转入口 */
+/* 加速线路：国内直连慢时，经中转（自己的 VPS / 转发服务）或机场节点连到节点 */
 function pageRelays() {
-  const list = allRelays();
-  setHead(list.length ? `${list.length} 个中转入口` : "国内直连慢时，经中转连到节点", btn("添加中转入口", () => relayForm(S.servers.find((x) => x.status !== "new") || S.servers[0]), "pri", "plus"));
-  if (!list.length) return h("div", { class: "card empty" }, "还没有中转入口",
-    h("div", { class: "note" }, "可以用面板里的另一台节点做中转，也可以填第三方转发服务给的入口地址。"));
+  const list = allRelays(), first = S.servers.find((x) => x.status !== "new") || S.servers[0];
+  setHead(list.length ? `${list.length} 条加速线路` : "国内直连慢时，经中转或机场连到节点", btn("添加加速线路", () => relayForm(first), "pri", "plus"));
+  if (!list.length) return h("div", { class: "card empty" }, "还没有加速线路",
+    h("div", { class: "note" }, "可以用自己的另一台 VPS、买的转发服务，或者机场订阅。"));
   return h("div", { class: "card tw" }, h("table", { class: "ut" },
     h("thead", {}, h("tr", {}, h("th", {}, "名称"), h("th", {}, "状态"), h("th", {}, "入口"), h("th", { class: "hide-m" }, "落地节点"), h("th", { class: "hide-t" }, "方式"), h("th", { class: "hide-m" }, "分配给"), h("th", {}))),
     h("tbody", {}, list.map((r) => h("tr", {},
       h("td", { class: "nowrap" }, h("b", { style: "font-weight:500" }, `${r.landing.name}-${r.name}`)),
       h("td", {}, relayPill(r)),
-      h("td", { class: "mono", style: "word-break:break-all" }, relayEntry(r)),
+      h("td", { class: r.sub_url ? "" : "mono", style: "word-break:break-all" }, relayEntry(r)),
       h("td", { class: "hide-m" }, r.landing.name),
-      h("td", { class: "hide-t mute" }, r.via_id ? `节点「${r.via_name}」` : "第三方转发"),
+      h("td", { class: "hide-t mute" }, relayKind(r)),
       h("td", { class: "hide-m mute" }, relayUsers(r)),
       h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:4px;justify-content:flex-end" },
         btn("编辑", () => relayForm(r.landing, r), "sm"),
         menu([
           [r.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/relays/${r.id}`, { enabled: !r.enabled }); await refresh(); })],
-          ["重新检测", act(async () => { await api("POST", `/api/servers/${r.server_id}/action`, { action: "test_relays" }); toast("约 1 分钟后出结果"); })],
+          ["重新检测", act(async () => {
+            if (!r.sub_url) { await api("POST", `/api/servers/${r.server_id}/action`, { action: "test_relays" }); return toast("约 1 分钟后出结果"); }
+            const d = await api("PATCH", `/api/relays/${r.id}`, { probe: true }); await refresh();
+            toast(d.info.ok ? `拉到 ${d.info.matched} 个可用节点` : d.info.err); })],
           "-",
-          ["删除", () => confirmDlg("删除中转入口", `删除「${r.landing.name}-${r.name}」？用户更新订阅后这个节点会消失。`, "删除", async () => { await api("DELETE", `/api/relays/${r.id}`); await refresh(); }), "danger"],
+          ["删除", () => confirmDlg("删除加速线路", `删除「${r.landing.name}-${r.name}」？用户更新订阅后这个节点会消失。`, "删除", async () => { await api("DELETE", `/api/relays/${r.id}`); await refresh(); }), "danger"],
         ]))))))));
 }
 
 function relayDialog(s) { relayForm(s); }
 
-// 添加 / 编辑中转入口
-function relayForm(landing, r) {
+// 添加加速线路第一步：按用户手上有什么来选，协议由面板决定
+const RELAY_KINDS = [
+  ["node", "自己的另一台 VPS", "例如香港、日本的 VPS。面板自动配置转发，速度最好，所有客户端都能用。", "推荐"],
+  ["third", "买的转发服务", "IPLC、IEPL 等端口转发。填商家给的入口地址，所有客户端都能用。"],
+  ["air", "机场订阅", "不用另外花钱，经机场节点连到这个节点。只有 Clash Meta 内核的客户端能用。"],
+];
+function relayPick(landing) {
+  const others = S.servers.filter((x) => x.id !== landing.id && x.status !== "new");
+  const d = $("#dlg");
+  dialog("添加加速线路", h("div", {},
+    h("p", { class: "mute sm", style: "margin:14px 0 0" }, "国内直连这个节点慢时，让流量先经过一个线路更好的地方。你手上有什么？"),
+    h("div", { class: "pick" }, RELAY_KINDS.map(([k, t, desc, tag]) => {
+      const dis = k === "node" && !others.length;
+      return h("button", { type: "button", disabled: dis, onclick: () => { d.close(); setTimeout(() => relayForm(landing, null, k), 0); } },
+        h("div", {}, h("b", {}, t, tag ? h("span", { class: "tag" }, tag) : null), h("small", {}, dis ? "需要先添加另一台节点（一台 VPS 就是一个节点）。" : desc)));
+    }))), [["取消"]]);
+}
+
+// 添加 / 编辑加速线路
+function relayForm(landing, r, pick) {
   if (!landing) return toast("请先添加节点");
+  const mode = r ? (r.sub_url ? "air" : r.via_id ? "node" : "third") : pick;
+  if (!mode) return relayPick(landing);
   const others = S.servers.filter((x) => x.id !== landing.id && x.status !== "new");
   const land = h("select", { disabled: !!r }, S.servers.filter((x) => x.status !== "new").map((x) => h("option", { value: x.id, selected: x.id === landing.id ? "" : null }, x.name)));
-  let mode = r ? (r.via_id ? "node" : "third") : others.length ? "node" : "third";
-  const name = h("input", { value: r ? r.name : "", placeholder: "例如：香港中转" });
+  const name = h("input", { value: r ? r.name : "", placeholder: mode === "air" ? "例如：机场中转" : "例如：香港中转" });
   const via = h("select", { disabled: !!r }, others.map((x) => h("option", { value: x.id, selected: r && r.via_id === x.id ? "" : null }, `${x.name}（${x.public_ip || "未上报 IP"}）`)));
-  const entry = h("input", { value: r && !r.via_id ? `${r.host}:${r.port}` : "", placeholder: "hk.example.com:30001" });
+  const entry = h("input", { value: r && mode === "third" ? `${r.host}:${r.port}` : "", placeholder: "hk.example.com:30001" });
+  const sub = h("input", { value: r?.sub_url || "", placeholder: "https://机场给的订阅链接" });
+  const filter = h("input", { value: r?.filter || "", placeholder: "例如：香港|HK" });
   const allU = r ? !!r.all_users : true;
   const ucbs = S.users.map((u) => [u.id, ...cb(r ? r.user_ids.includes(u.id) : false, u.name)]);
   let scope = allU ? "all" : "some";
   const box = h("div", {});
   const target = () => { const L = S.servers.find((x) => x.id === +land.value) || landing, re = L.routes.find((x) => x.kind === "reality");
     return L.public_ip && re ? `${L.public_ip}:${re.port}` : "等待节点上报"; };
-  const seg = (opts, cur, onPick) => h("div", { class: "seg" }, opts.map(([k, t, dis]) => h("button", { type: "button", class: k === cur ? "on" : "", disabled: !!dis, onclick: () => onPick(k) }, t)));
+  const seg = (opts, cur, onPick) => h("div", { class: "seg" }, opts.map(([k, t]) => h("button", { type: "button", class: k === cur ? "on" : "", onclick: () => onPick(k) }, t)));
   const draw = () => {
     box.replaceChildren(h("div", {},
       !r && field("落地节点", land, "用户最终从这个节点的 IP 出去"),
-      h("div", { class: "field" }, h("span", {}, "中转方式"),
-        seg([["node", "面板里的节点", !others.length || (r && !r.via_id)], ["third", "第三方转发", r && r.via_id]], mode, (k) => { mode = k; draw(); }),
-        mode === "node" && !others.length ? h("small", {}, "需要先添加另一台节点（例如香港 VPS）") : null),
-      mode === "node"
-        ? field("中转节点", via, "自动在这台节点上配置端口转发，落地换端口或换 IP 时自动跟随")
-        : h("div", {},
-            field("入口地址", entry, "转发服务给你的 地址:端口"),
-            h("div", { class: "field" }, h("span", {}, "转发目标（填到转发服务后台）"),
-              h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "code mono sp" }, target()), btn("复制", () => copy(target()), "sm")),
-              h("small", {}, "使用第三方转发后，这个节点的直连端口不再自动更换"))),
+      mode === "node" && field("中转节点", via, "面板自动在这台节点上配置转发，落地换端口或换 IP 时自动跟随"),
+      mode === "third" && h("div", {},
+        field("入口地址", entry, "转发服务给你的 地址:端口"),
+        h("div", { class: "field" }, h("span", {}, "转发目标（填到转发服务后台）"),
+          h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "code mono sp" }, target()), btn("复制", () => copy(target()), "sm")),
+          h("small", {}, "使用转发服务后，这个节点的直连端口不再自动更换"))),
+      mode === "air" && h("div", {},
+        field("机场订阅链接", sub, "客户端会用这个链接拉机场节点，只分给自己人用"),
+        field("只用这些机场节点（可选）", filter, "按节点名筛选，留空用全部；会自动挑最快的一个"),
+        h("div", { class: "note", style: "margin-top:12px" }, "只有 Clash Meta 内核的客户端能用，例如 Clash Verge、FlClash、OpenClash。添加后需要在客户端更新一次订阅。")),
       field("名称", name, "订阅里显示为「落地节点名-名称」"),
       h("div", { class: "field" }, h("span", {}, "可用用户"),
         seg([["all", "全部用户"], ["some", "指定用户"]], scope, (k) => { scope = k; draw(); }),
@@ -653,12 +688,16 @@ function relayForm(landing, r) {
   };
   land.addEventListener("change", draw);
   draw();
-  dialog(r ? `编辑中转入口 · ${landing.name}-${r.name}` : "添加中转入口", box, [["取消"], [r ? "保存" : "添加", async () => {
+  const title = (RELAY_KINDS.find((x) => x[0] === mode) || [])[1];
+  dialog(r ? `编辑加速线路 · ${landing.name}-${r.name}` : `添加加速线路 · ${title}`, box, [["取消"], [r ? "保存" : "添加", async () => {
     const users = { all_users: scope === "all", user_ids: ucbs.filter((x) => x[1].checked).map((x) => x[0]) };
-    if (r) await api("PATCH", `/api/relays/${r.id}`, { name: name.value, ...(r.via_id ? {} : { entry: entry.value }), ...users });
-    else await api("POST", `/api/servers/${land.value}/relays`, { name: name.value, ...(mode === "node" ? { via_id: +via.value } : { entry: entry.value }), ...users });
-    await refresh(); go("relays"); toast(r ? "已保存" : "已添加，约 1 分钟后生效并出检测结果");
-  }, "pri"]]);
+    const kind = mode === "air" ? { sub_url: sub.value, filter: filter.value } : mode === "third" ? { entry: entry.value } : r ? {} : { via_id: +via.value };
+    const d = r ? await api("PATCH", `/api/relays/${r.id}`, { name: name.value, ...kind, ...users })
+      : await api("POST", `/api/servers/${land.value}/relays`, { name: name.value, ...kind, ...users });
+    await refresh(); go("relays");
+    if (mode === "air") toast(d.info?.ok ? `已${r ? "保存" : "添加"}，拉到 ${d.info.matched} 个可用节点` : `已${r ? "保存" : "添加"}，但${d.info?.err || "暂时拉不到订阅"}`);
+    else toast(r ? "已保存" : "已添加，约 1 分钟后生效并出检测结果");
+  }, "pri"]], r ? [] : [["上一步", () => { setTimeout(() => relayPick(landing), 0); }]]);
 }
 
 /* 出口代理 */
@@ -794,7 +833,7 @@ function userRow(u) {
       u.quota ? h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${pct}%` })) : h("div", { class: "mute sm" }, `今日 ${fmtBytes(u.today)}`)),
     h("td", { class: "hide-m nowrap" }, u.expire_at ? h("div", {}, fmtDate(u.expire_at), h("div", { class: "sm", style: `color:var(${days <= 0 ? "--bad" : days <= 7 ? "--warn" : "--mute"})` }, days <= 0 ? "已过期" : `剩余 ${days} 天`)) : h("span", { class: "mute" }, "长期")),
     h("td", { class: "hide-t" }, (() => { const rs = allRelays().filter((r) => !r.all_users && r.user_ids.includes(u.id));
-      return lands.length || rs.length ? h("div", { class: "nowrap" }, rs.map((r) => h("div", { class: "sm" }, "中转 · " + r.name)), lands.map((l) => h("div", { class: "sm" }, "出口 · " + l.name))) : h("span", { class: "mute" }, "—"); })()),
+      return lands.length || rs.length ? h("div", { class: "nowrap" }, rs.map((r) => h("div", { class: "sm" }, "加速 · " + r.name)), lands.map((l) => h("div", { class: "sm" }, "出口 · " + l.name))) : h("span", { class: "mute" }, "—"); })()),
     h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap;gap:4px" },
       h("button", { class: "btn icon sm", "aria-label": "复制订阅链接", title: "复制订阅链接", onclick: () => copy(subUrl(u)) }, ic("copy")),
       h("button", { class: "btn icon sm", "aria-label": "二维码", title: "二维码", onclick: () => showQr(u) }, ic("qr")))),
@@ -834,7 +873,7 @@ function editUser(u) {
       h("div", { class: "sp" }, field("流量限额（GB）", quota, "留空表示不限")),
       h("div", { class: "sp" }, field("到期日", exp, "当天 24:00 到期，留空表示长期"))),
     resetRow,
-    rels.length ? h("div", { class: "field" }, h("span", {}, "中转入口"), rels.map((x) => x[2])) : null,
+    rels.length ? h("div", { class: "field" }, h("span", {}, "加速线路"), rels.map((x) => x[2])) : null,
     lands.length ? h("div", { class: "field" }, h("span", {}, "出口代理"), lands.map((x) => x[2])) : null),
     [["取消"], ["保存", async () => {
       const e = exp.value ? new Date(exp.value + "T23:59:59+08:00").getTime() : 0;

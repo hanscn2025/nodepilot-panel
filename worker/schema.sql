@@ -107,7 +107,8 @@ CREATE TABLE IF NOT EXISTS landings (
 );
 -- 中转入口：端口转发到落地节点的 Reality 端口。
 -- via_id 不为空 = 面板里的另一台节点做中转（agent 自动配置转发，port 是它上面的监听端口）；
--- via_id 为空 = 第三方转发服务（host:port 是商家给的入口，转发目标由用户在商家后台填）。
+-- via_id 为空 = 第三方转发服务（host:port 是商家给的入口，转发目标由用户在商家后台填）；
+-- sub_url 不为空 = 机场订阅做前置，不经端口转发。
 CREATE TABLE IF NOT EXISTS relays (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   server_id INTEGER NOT NULL,
@@ -119,6 +120,8 @@ CREATE TABLE IF NOT EXISTS relays (
   all_users INTEGER NOT NULL DEFAULT 1,
   user_ids TEXT NOT NULL DEFAULT '[]',
   info TEXT NOT NULL DEFAULT '{}',
+  sub_url TEXT NOT NULL DEFAULT '',    -- 不为空 = 机场订阅做前置（客户端链式代理，经 Shadowsocks 到落地）
+  filter TEXT NOT NULL DEFAULT '',     -- 机场节点名筛选（正则），空 = 全部
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS relays_server ON relays(server_id);
