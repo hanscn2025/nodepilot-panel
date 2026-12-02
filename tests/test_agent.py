@@ -246,6 +246,24 @@ class XrayUpgradeTest(unittest.TestCase):
              mock.patch.object(agent, "xray_running", return_value=running), mock.patch.object(agent.time, "sleep"):
             agent.upgrade_xray()
 
+    def test_switch_to_given_version_skips_latest_lookup(self):
+        def fake_dl(tag, dest):
+            self.assertEqual(tag, "v25.3.6", "切换到用户选的版本（这里是降级）")
+            os.makedirs(dest, exist_ok=True)
+            for f in agent.XRAY_FILES:
+                with open(f"{dest}/{f}", "w") as fh:
+                    fh.write("old-ver")
+        with mock.patch.object(agent, "xray_version", return_value="26.1.1"), mock.patch.object(agent, "xray_latest_tag", side_effect=AssertionError("不该查最新版")), \
+             mock.patch.object(agent, "download_xray", side_effect=fake_dl), mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(agent, "xray_running", return_value=True), mock.patch.object(agent.time, "sleep"):
+            agent.upgrade_xray("25.3.6")
+        self.assertEqual(set(self.files().values()), {"old-ver"})
+
+    def test_same_version_noop(self):
+        with mock.patch.object(agent, "xray_version", return_value="26.1.1"), mock.patch.object(agent, "download_xray") as dl:
+            agent.upgrade_xray("v26.1.1")
+        dl.assert_not_called()
+
     def test_upgrade_ok(self):
         self.run_upgrade()
         self.assertEqual(set(self.files().values()), {"new"})

@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.23.0";
+const PANEL_VERSION = "0.24.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -410,7 +410,8 @@ async function state(env) {
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
     ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")),
-    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse((await setting(env, "xray_latest")) || "{}").v || "" };
+    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse((await setting(env, "xray_latest")) || "{}").v || "",
+    xrayList: JSON.parse((await setting(env, "xray_releases")) || "{}").list || [], xraySwitchMin: XRAY_SWITCH_MIN };
   // 最近 30 天的流量明细（北京时间）：总趋势、每个节点每天、每个用户近 7 天、本月
   const dayAgo = (n) => new Date(now() + 8 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
   const since = dayAgo(29), week = dayAgo(6), month = today().slice(0, 8) + "01";
@@ -456,6 +457,17 @@ async function latestVersion(env, force) {
   }
   return v || c.v || null;
 }
+// Xray 最近的发布版本（版本切换用）：读官方 releases.atom（不占 GitHub API 额度），缓存 1 天
+async function xrayReleases(env, force) {
+  const c = JSON.parse((await setting(env, "xray_releases")) || "{}");
+  if (!force && c.list?.length && now() - c.at < 864e5) return c.list;
+  const r = await fetch("https://github.com/XTLS/Xray-core/releases.atom", { headers: { "user-agent": "NodePilot" }, signal: AbortSignal.timeout(8000) }).catch(() => null);
+  const xml = r && r.ok ? await r.text().catch(() => "") : "";
+  const list = [...xml.matchAll(/<entry>[\s\S]*?<updated>([^<]+)<\/updated>[\s\S]*?\/releases\/tag\/v?([\d.]+)"/g)].map((m) => ({ v: m[2], date: m[1].slice(0, 10) })).slice(0, 15);
+  if (list.length) await setSetting(env, "xray_releases", JSON.stringify({ list, at: now() }));
+  return list.length ? list : c.list || [];
+}
+const XRAY_SWITCH_MIN = "0.19.0";   // 能切换指定版本、重启内核的最低 agent 版本
 // Xray 官方最新版本：读 releases/latest 的跳转地址（不占 GitHub API 额度），缓存 1 天
 async function xrayLatest(env, force) {
   const c = JSON.parse((await setting(env, "xray_latest")) || "{}");
@@ -494,7 +506,7 @@ async function runUpdate(env) {
    导出节点、线路、用户、加速线路、出口代理、CF 优选 IP 和设置；不含事件日志、检测记录、每日流量明细。
    登录密码、会话密钥、两步验证不导出也不导入：导入后仍用当前面板的密码登录。 */
 const BACKUP_TABLES = ["settings", "servers", "routes", "users", "landings", "relays", "cf_ips"];
-const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest"]);
+const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest", "xray_releases"]);
 async function exportBackup(env) {
   const tables = {};
   for (const t of BACKUP_TABLES) {
@@ -607,6 +619,16 @@ async function admin(req, env, url) {
       const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade");
       await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), id).run();
       await event(env, id, `Agent 升级：${s.agent_version} → ${AGENT_LATEST}`);
+      return json({ ok: true });
+    }
+    // 切换到指定 Xray 版本（可升级也可降级），或只重启内核
+    if (a === "xray_switch" || a === "restart_xray") {
+      if (!s.agent_version || verLt(s.agent_version, XRAY_SWITCH_MIN)) return bad(`先把这个节点的 Agent 升级到 ${XRAY_SWITCH_MIN} 以上`);
+      const ver = String(body.version || "").replace(/^v/, "");
+      if (a === "xray_switch" && !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ver)) return bad("版本号格式不对");
+      const acts = new Set(JSON.parse(s.actions)); acts.add(a === "restart_xray" ? "restart_xray" : `xray:${ver}`);
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      await event(env, id, a === "restart_xray" ? "重启 Xray 内核" : `切换 Xray 内核：${s.xray_version || "未知"} → ${ver}`);
       return json({ ok: true });
     }
     if (a === "upgrade_xray") {
@@ -888,7 +910,7 @@ async function admin(req, env, url) {
     await event(env, null, `导入了备份：${counts.servers} 个节点、${counts.users} 个用户、${counts.relays || 0} 条加速线路、${counts.landings || 0} 个出口代理`, true);
     return json({ ok: true, counts });
   }
-  if (p === "/api/update/check" && m === "POST") { await xrayLatest(env, true); return json({ latest: await latestVersion(env, true) }); }
+  if (p === "/api/update/check" && m === "POST") { await xrayLatest(env, true); await xrayReleases(env, true); return json({ latest: await latestVersion(env, true) }); }
   if (p === "/api/update/config" && m === "POST") {
     if (body.clear) { await setSetting(env, "gh_token", null); await setSetting(env, "gh_repo", null); return json({ ok: true }); }
     const repo = String(body.repo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/$/g, "");
@@ -1049,6 +1071,7 @@ async function agentHello(req, env, s) {
   }
   await ensureRoutes(env, s, busy);
   if (ipChanged) await onIpChange(env, s, s.public_ip, pub);
+  if (s.xray_version && b.xray_version && String(b.xray_version) !== s.xray_version) await event(env, s.id, `Xray 内核已切换：${s.xray_version} → ${b.xray_version}`);
 
   // agent 生成的 Reality 公钥、选定的伪装站点
   if (b.keys && typeof b.keys === "object") {
@@ -1224,6 +1247,7 @@ async function agentTraffic(req, env, s) {
 // 有新版本时记一条事件并推送一次（带更新内容）
 async function checkUpdates(env) {
   await xrayLatest(env).catch(() => {});
+  await xrayReleases(env).catch(() => {});
   const v = await latestVersion(env).catch(() => null);
   if (!v || !verLt(PANEL_VERSION, v) || (await setting(env, "upd_notified")) === v) return;
   const hist = JSON.parse((await setting(env, "upd_latest")) || "{}").hist || [];

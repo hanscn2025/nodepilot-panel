@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -137,11 +137,13 @@ def download_xray(tag, dest):
     os.chmod(f"{dest}/np-xray", 0o755)
 
 
-def upgrade_xray():
-    """升级 Xray 内核：新内核先校验现有配置，通过才替换；重启后没跑起来就换回旧版本"""
-    cur, tag = xray_version(), xray_latest_tag()
+def upgrade_xray(tag=None):
+    """切换 Xray 内核到指定版本（不指定则为最新版，可升级也可降级）：
+    新内核先校验现有配置，通过才替换；重启后没跑起来就换回旧版本"""
+    cur = xray_version()
+    tag = "v" + (tag or xray_latest_tag()).lstrip("v")
     if tag.lstrip("v") == cur:
-        log(f"Xray 已是最新 {cur}")
+        log(f"Xray 已是 {cur}，不用切换")
         return
     tmp = f"{XRAY_DIR}/.new"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -163,7 +165,7 @@ def upgrade_xray():
                 os.replace(f"{XRAY_DIR}/{f}.bak", f"{XRAY_DIR}/{f}")
         sh("systemctl", "restart", XRAY_UNIT)
         raise RuntimeError(f"Xray {tag} 启动失败，已换回 {cur}")
-    log(f"Xray 内核已升级：{cur} → {tag.lstrip('v')}")
+    log(f"Xray 内核已切换：{cur} → {tag.lstrip('v')}")
 
 
 def xray_version():
@@ -977,12 +979,18 @@ def main():
                 check_relays(state)
             if "upgrade" in acts:
                 upgrade(panel)
-            if "upgrade_xray" in acts:
+            want = next((a[5:] for a in acts if isinstance(a, str) and a.startswith("xray:")), None)
+            if "upgrade_xray" in acts or want:
                 try:
-                    upgrade_xray()
+                    upgrade_xray(want)
+                    err = None
                 except Exception as e:
                     err = str(e)[:300]
-                    log("内核升级：", err)
+                    log("内核切换：", err)
+            elif "restart_xray" in acts:
+                sh("systemctl", "restart", XRAY_UNIT)
+                time.sleep(2)
+                log("Xray 内核已重启" if xray_running() else "Xray 内核重启后没有运行")
             if "refresh_ip" in acts:
                 ip_at = 0                                   # 下一轮立刻重新获取公网 IP
             force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)
