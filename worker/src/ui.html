@@ -590,7 +590,7 @@ function nodeCard(s) {
               h("span", { class: "v mono" }, !r.enabled ? "关闭" : noDomain ? "未设 CDN 域名" : `:${r.port}`)); }),
           s.relay_for.map((x) => h("div", { class: "li" }, h("span", { class: "k" }, "端口转发", h("small", {}, "→ " + x.to)), h("span", { class: "v mono" }, `:${x.port}`)))),
         h("section", {}, h("div", { class: "sec-t" }, "运行状况"),
-          row("封锁检测", chk, chkC),
+          gpLow(s) ? h("div", { class: "li" }, h("span", { class: "k" }, "封锁检测"), h("span", { class: "v " + chkC }, chk, pill("warn", "额度不足"))) : row("封锁检测", chk, chkC),
           !!re?.enabled && h("div", { class: "li" }, h("span", { class: "k" }, "Reality 目标站"), h("span", { class: "v" }, re.params?.sni || "—", s.target_info?.current && !s.target_info.current.ok ? targetPill(s) : null)),
           s.relays.map((r) => { const [t, c] = relayStatus(r, s); return row("加速 · " + r.name, t, c === "ok" ? "c-ok" : c === "bad" ? "c-bad" : ""); }),
           s.landings.map((l) => row("出口 · " + l.name, !l.enabled ? "已停用" : l.info.ok == null ? (online(s) ? "检测中" : "—") : l.info.ok ? `${l.info.ms} ms` : (l.info.err || "不可用"),
@@ -978,6 +978,8 @@ function setNotify() {
 // 版本比较、节点 agent 状态
 const verLt = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
   for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); } return false; };
+// Globalping 额度不够、最近一次检测被推迟（agent 15 分钟后自动重试）
+const gpLow = (s, win = 2 * 3600e3) => { const t = (s.gp_info?.low_at || 0) * 1000; return online(s) && t > (s.checks[0]?.at || 0) && S.now - t < win; };
 const agentOld = (s) => s.status !== "new" && s.agent_version && verLt(s.agent_version, S.ver.agent);
 const agentManual = (s) => agentOld(s) && verLt(s.agent_version, S.ver.selfUpgrade);   // 太旧，不认识面板的升级指令
 function upgradeAgent(s) {
@@ -1070,9 +1072,23 @@ function setIntegrations() {
         btn("验证并保存", act(async () => { await api("POST", "/api/settings/cloudflare", { token: cfToken.value }); await refresh(); toast("令牌有效，已保存"); }), "pri"),
         h("span", { class: "sp" }),
         S.cfToken && btn("清除", () => confirmDlg("清除 Cloudflare 令牌", "之后更换 IP 需要手动修改 DNS 解析。", "清除", async () => { await api("POST", "/api/settings/cloudflare", { clear: true }); await refresh(); }), "ghost danger"))),
+    gpCard(),
     scard("CDN 域名解析", h("span", { class: "mute sm" }, S.cfToken ? "节点换 IP 后自动更新" : "需要 API 令牌"),
       hosts.length ? hosts.map((x) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k mono" }, x.cf_host), h("span", { class: "v mono" }, "→ " + (x.public_ip || "—"))))
         : h("div", { class: "mute" }, "还没有节点设置 CDN 域名")));
+}
+
+function gpCard() {
+  const inp = h("input", { type: "password", autocomplete: "off", placeholder: S.gpToken ? "已设置，输入新令牌可替换" : "" });
+  const bad = S.servers.some((x) => x.gp_info?.bad), low = S.servers.filter((x) => gpLow(x, 864e5));
+  return scard("Globalping", S.gpToken ? (bad ? pill("bad", "令牌无效") : pill("ok", "已设置")) : pill("idle", "未设置"),
+    h("div", { class: "mute sm" }, "封锁检测和 CF 优选用的国内探针。默认每台 VPS 按自己的 IP 计免费额度，共享 IP 时容易不够，可在 dash.globalping.io 注册后创建令牌。"),
+    !!low.length && h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k" }, "近 24 小时额度不足"), h("span", { class: "v c-warn" }, low.map((x) => x.name).join("、"))),
+    field("令牌", inp),
+    h("div", { class: "acts" },
+      btn("验证并保存", act(async () => { await api("POST", "/api/settings/globalping", { token: inp.value }); await refresh(); toast("令牌有效，已保存"); }), ""),
+      h("span", { class: "sp" }),
+      S.gpToken && btn("清除", () => confirmDlg("清除 Globalping 令牌", "之后只用各 VPS 自己的免费额度。", "清除", async () => { await api("POST", "/api/settings/globalping", { clear: true }); await refresh(); }), "ghost danger")));
 }
 
 function setAppearance() {

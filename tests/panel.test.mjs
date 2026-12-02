@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const AGENT_VER = fs.readFileSync(path.join(ROOT, "agent", "agent.py"), "utf8").match(/^VERSION = "([\d.]+)"/m)[1];   // 当前最新 agent
 const PORT = 18900 + Math.floor(Math.random() * 90);
 const BASE = `http://127.0.0.1:${PORT}`;
 let dir, proc, cookie = "";
@@ -33,7 +34,7 @@ const links = (b64) => Buffer.from(b64, "base64").toString().split("\n").filter(
 const names = (b64) => links(b64).map((l) => decodeURIComponent(l.split("#")[1] || ""));
 const proxies = (yaml) => yaml.split("\n").filter((l) => l.startsWith("  - {")).map((l) => JSON.parse(l.slice(4)));
 async function hello(token, extra = {}) {
-  return (await call("POST", "/api/agent/hello", { agent_version: "0.15.0", xray_version: "26.11.9", xray_running: true, public_ip: "203.0.113.10",
+  return (await call("POST", "/api/agent/hello", { agent_version: AGENT_VER, xray_version: "26.11.9", xray_running: true, public_ip: "203.0.113.10",
     applied_version: 0, busy_ports: [], keys: {}, ...extra }, { auth: false, agent: token })).data;
 }
 
@@ -207,6 +208,18 @@ test("agent 自动升级：≥0.14.0 的旧版本会收到升级指令，更旧�
   assert.ok(!h.actions.includes("upgrade"));
   assert.equal((await api("POST", `/api/servers/${r.data.id}/action`, { action: "upgrade" })).status, 400, "太旧的要手动升级");
   await api("DELETE", `/api/servers/${r.data.id}`);
+});
+
+test("Globalping：令牌随心跳下发，额度状态显示在节点上", async () => {
+  const s = (await state()).servers[0];
+  let h = await hello(srvToken, { applied_version: s.version });
+  assert.equal(h.gp_token, "", "没设置时下发空");
+  const low = Math.floor(Date.now() / 1000);
+  await hello(srvToken, { applied_version: s.version, gp: { auth: false, bad: true, low_at: low } });
+  const g = (await state()).servers[0].gp_info;
+  assert.deepEqual(g, { auth: false, bad: true, low_at: low });
+  assert.equal((await api("POST", "/api/settings/globalping", { token: "" })).status, 400);
+  assert.equal((await api("POST", "/api/settings/globalping", { clear: true })).status, 200);
 });
 
 test("备份：导出再导入，数据不变，登录密码不变", async () => {

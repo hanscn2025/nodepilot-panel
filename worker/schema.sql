@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS servers (
   target_info TEXT NOT NULL DEFAULT '{}',  -- agent 上报的伪装站点检测结果
   target_extra TEXT NOT NULL DEFAULT '',   -- 用户自己加的候选伪装站点
   upgrade_at INTEGER NOT NULL DEFAULT 0,   -- 上次让 agent 自动升级的时间（避免反复触发）
+  gp_info TEXT NOT NULL DEFAULT '{}',      -- agent 上报的 Globalping 额度状态
   created_at INTEGER NOT NULL
 );
 

@@ -191,5 +191,51 @@ class UpgradeTest(unittest.TestCase):
         self.assertIn("'https://x.example.com;rm -rf /'", s.call_args[0][-1], "面板地址要加引号，不能被当成命令执行")
 
 
+class GlobalpingTest(unittest.TestCase):
+    def setUp(self):
+        agent.GP_TOKEN, agent.GP_USE = "", ""
+        agent.GP_STAT.update(auth=False, bad=False, low_at=0, left=None)
+
+    def limits(self, anon, tok=None):
+        """模拟 /v1/limits：anon/tok 是剩余额度，tok="bad" 表示令牌无效"""
+        def fake(method, url, data=None, headers=None, timeout=30):
+            self.assertEqual(url, agent.GP_LIMITS, "额度不够时不能发起测量")
+            if (headers or {}).get("authorization"):
+                if tok == "bad":
+                    return 401, b"{}"
+                return 200, json.dumps({"rateLimit": {"measurements": {"create": {"remaining": tok}}}, "credits": {"remaining": 5}}).encode()
+            return 200, json.dumps({"rateLimit": {"measurements": {"create": {"remaining": anon}}}}).encode()
+        return mock.patch.object(agent, "http", side_effect=fake)
+
+    def test_anonymous(self):
+        with self.limits(250):
+            self.assertTrue(agent.gp_pick(agent.CHECK_COST))
+        self.assertEqual(agent.GP_USE, "")
+
+    def test_token_first_then_fallback(self):
+        agent.GP_TOKEN = "T"
+        with self.limits(250, 400):
+            self.assertTrue(agent.gp_pick(100))
+        self.assertEqual((agent.GP_USE, agent.GP_STAT["auth"], agent.GP_STAT["left"]), ("T", True, 405), "token 额度 + credits")
+        with self.limits(250, 10):
+            self.assertTrue(agent.gp_pick(100))
+        self.assertEqual((agent.GP_USE, agent.GP_STAT["auth"]), ("", False), "token 额度用完时用 VPS 自己的匿名额度")
+
+    def test_bad_token(self):
+        agent.GP_TOKEN = "T"
+        with self.limits(250, "bad"):
+            self.assertTrue(agent.gp_pick(10))
+        self.assertTrue(agent.GP_STAT["bad"])
+        self.assertEqual(agent.GP_USE, "")
+
+    def test_low_skips_without_spending(self):
+        state = {"routes": [{"kind": "reality", "port": 443}]}
+        with self.limits(20):
+            self.assertFalse(agent.do_check("https://p", "t", state, "1.2.3.4"), "返回 False，主循环 15 分钟后重试")
+        self.assertGreater(agent.GP_STAT["low_at"], 0, "上报给面板显示额度不足")
+        with self.limits(20):
+            self.assertFalse(agent.do_optimize("https://p", "t", {"cf_host": "x.example.com"}))
+
+
 if __name__ == "__main__":
     unittest.main()

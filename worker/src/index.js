@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.16.0";
+const PANEL_VERSION = "0.17.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -241,7 +241,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "10";
+const SCHEMA_V = "11";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -252,6 +252,7 @@ const ADD_COLS = [
   ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"],
   ["servers", "upgrade_at INTEGER NOT NULL DEFAULT 0"],
   ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
+  ["servers", "gp_info TEXT NOT NULL DEFAULT '{}'"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -397,16 +398,18 @@ async function state(env) {
     s.actions = JSON.parse(s.actions);
     s.alerts = JSON.parse(s.alerts || "{}");
     s.target_info = JSON.parse(s.target_info || "{}");
+    s.gp_info = JSON.parse(s.gp_info || "{}");
     s.today = day.filter((d) => d.server_id === s.id).reduce((a, d) => a + d.up + d.down, 0);
   }
   const tg = { configured: !!(await setting(env, "tg_token")), chat: (await setting(env, "tg_chat")) || "" };
   const cfToken = !!(await setting(env, "cf_token"));
+  const gpToken = !!(await setting(env, "gp_token"));
   const twofa = !!(await setting(env, "totp_secret"));
   const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
     ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")) };
-  return { servers, users, events, tg, cfToken, twofa, ver, now: now() };
+  return { servers, users, events, tg, cfToken, gpToken, twofa, ver, now: now() };
 }
 
 /* ---------------- 面板更新（经 GitHub） ----------------
@@ -815,6 +818,17 @@ async function admin(req, env, url) {
     await setSetting(env, "cf_token", token);
     return json({ ok: true });
   }
+  if (p === "/api/settings/globalping" && m === "POST") {
+    if (body.clear) { await setSetting(env, "gp_token", null); return json({ ok: true }); }
+    const token = String(body.token || "").trim();
+    if (!token) return bad("请填写令牌");
+    const r = await fetch("https://api.globalping.io/v1/limits", { headers: { authorization: `Bearer ${token}` } }).catch(() => null);
+    if (!r) return bad("连不上 Globalping，稍后再试");
+    if (r.status === 401 || r.status === 403) return bad("令牌无效");
+    const d = await r.json().catch(() => ({}));
+    await setSetting(env, "gp_token", token);
+    return json({ ok: true, limit: d?.rateLimit?.measurements?.create?.limit || 0, credits: d?.credits?.remaining || 0 });
+  }
   if (p === "/api/settings/telegram/test" && m === "POST") {
     const r = await notify(env, null, "测试消息：告警通道正常");
     return r.ok ? json({ ok: true }) : bad(r.error);
@@ -988,6 +1002,10 @@ async function agentHello(req, env, s) {
     const t = JSON.stringify(b.targets);   // agent 每次心跳都带，只有变了才写库（省 D1 写入额度）
     if (t.length < 8000 && t !== s.target_info) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
   }
+  if (b.gp && typeof b.gp === "object") {   // Globalping 额度状态，变了才写
+    const g = JSON.stringify({ auth: !!b.gp.auth, bad: !!b.gp.bad, low_at: +b.gp.low_at || 0 });
+    if (g !== s.gp_info) await env.DB.prepare("UPDATE servers SET gp_info=? WHERE id=?").bind(g, s.id).run();
+  }
   await ensureRoutes(env, s, busy);
   if (ipChanged) await onIpChange(env, s, s.public_ip, pub);
 
@@ -1060,7 +1078,7 @@ async function agentHello(req, env, s) {
     await event(env, s.id, `Agent 自动升级：${av} → ${AGENT_LATEST}`);
   }
   const cur = await env.DB.prepare("SELECT version, actions FROM servers WHERE id=?").bind(s.id).first();
-  const out = { version: cur.version, actions: JSON.parse(cur.actions) };
+  const out = { version: cur.version, actions: JSON.parse(cur.actions), gp_token: (await setting(env, "gp_token")) || "" };
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
   if ((+b.applied_version || 0) !== cur.version || b.want_config) {
     const routes = (await env.DB.prepare("SELECT id, kind, port, params FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;

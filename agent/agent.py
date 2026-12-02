@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -33,6 +33,12 @@ OPT_NEW = 7
 OPT_COST = 12 * 3
 POOL_EVERY = 12 * 60 * 60     # 每 12 小时刷新一次优选候选池（VPS 上筛掉不能用的 IP）
 GP = "https://api.globalping.io/v1/measurements"
+GP_LIMITS = "https://api.globalping.io/v1/limits"
+GP_TOKEN = ""                # 面板下发的 Globalping token（可选）
+GP_USE = ""                  # 这一轮用哪个额度：token 或 ""（匿名，按 VPS IP 计）
+GP_STAT = {"auth": False, "bad": False, "low_at": 0, "left": None}
+CHECK_COST = 10 + 2 * (10 + 8)   # 被墙检测一轮用掉的探针数（Globalping 按探针计额度）
+GP_RETRY = 15 * 60           # 额度不够时多久后再试
 
 # Reality 伪装站点候选。要求：TLS1.3、支持 X25519MLKEM768（Xray 26.9.8+ 需要）、证书含该域名、支持 h2，
 # 并且在本机用临时 Reality 服务端+客户端真实连通过，才会采用。面板里还能加自定义候选。
@@ -587,16 +593,50 @@ def check_relays(state):
     log("中转检测：" + "，".join(f"#{k} {'通 ' + str(v['ms']) + 'ms' if v['ok'] else v['err']}" for k, v in res.items()))
 
 
+# ---------------- Globalping 额度 ----------------
+def gp_hdr(tok=None):
+    tok = GP_USE if tok is None else tok
+    return {"authorization": "Bearer " + tok} if tok else {}
+
+
+def gp_left(tok):
+    """剩余可用探针数；token 无效或查不到返回 None"""
+    st, b = http("GET", GP_LIMITS, headers=gp_hdr(tok), timeout=15)
+    if tok:
+        GP_STAT["bad"] = st == 401
+    try:
+        d = json.loads(b)
+        return d["rateLimit"]["measurements"]["create"]["remaining"] + ((d.get("credits") or {}).get("remaining") or 0)
+    except Exception:
+        return None
+
+
+def gp_pick(need):
+    """选这一轮用的额度：先用 token，不够再用匿名额度。都不够返回 False。"""
+    global GP_USE
+    if GP_TOKEN:
+        left = gp_left(GP_TOKEN)
+        if not GP_STAT["bad"] and (left is None or left >= need):
+            GP_USE = GP_TOKEN; GP_STAT["auth"] = True; GP_STAT["left"] = left
+            return True
+    left = gp_left("")
+    GP_USE = ""; GP_STAT["auth"] = False; GP_STAT["left"] = left
+    if left is None or left >= need:
+        return True
+    GP_STAT["low_at"] = int(time.time())
+    return False
+
+
 # ---------------- 被墙检测（Globalping） ----------------
 def gp_start(target, port, locations):
     st, b = http("POST", GP, {"type": "ping", "target": target, "locations": locations,
-                              "measurementOptions": {"protocol": "TCP", "port": port, "packets": 3}})
+                              "measurementOptions": {"protocol": "TCP", "port": port, "packets": 3}}, gp_hdr())
     return json.loads(b).get("id") if st in (200, 202) else None
 
 
 def gp_result(mid, kind="ping"):
     for _ in range(30):
-        st, b = http("GET", f"{GP}/{mid}")
+        st, b = http("GET", f"{GP}/{mid}", headers=gp_hdr())
         if st == 200:
             d = json.loads(b)
             if d.get("status") == "finished":
@@ -621,15 +661,19 @@ def ping_stats(d):
 def do_check(panel, token, state, ip):
     reality = next((r for r in state.get("routes", []) if r["kind"] == "reality"), None)
     if not ip or not reality:
-        return
+        return True
+    if not gp_pick(CHECK_COST):
+        log(f"被墙检测：Globalping 额度不够，{GP_RETRY // 60} 分钟后再试")
+        return False
     cn = [{"country": "CN", "limit": 10}]
     intl = [{"magic": "HK", "limit": 2}, {"magic": "JP", "limit": 2}, {"magic": "SG", "limit": 2}, {"magic": "US", "limit": 2}]
     ports = [22, reality["port"]]
     ctrl = gp_start("www.baidu.com", 443, cn)
     ids = {p: (gp_start(ip, p, cn), gp_start(ip, p, intl)) for p in ports}
     if not ctrl or not all(a and b for a, b in ids.values()):
-        log("Globalping 拒绝了检测请求（可能额度用完），下次再试")
-        return
+        log(f"被墙检测：Globalping 拒绝了请求（可能额度用完），{GP_RETRY // 60} 分钟后再试")
+        GP_STAT["low_at"] = int(time.time())
+        return False
     c_ok, c_tot = ping_stats(gp_result(ctrl))
     results = []
     for p, (a, b) in ids.items():
@@ -640,6 +684,7 @@ def do_check(panel, token, state, ip):
                  {"authorization": "Bearer " + token})
     v = json.loads(b).get("verdict") if st == 200 else f"上报失败 {st}"
     log("被墙检测：", " ".join(f"{x['port']}:国内{x['cn_ok']}/{x['cn_tot']} 海外{x['in_ok']}/{x['in_tot']}" for x in results), "→", v)
+    return True
 
 
 # ---------------- Cloudflare IP 优选 ----------------
@@ -654,25 +699,17 @@ def rand_ip(cidr):
             return ".".join(str((n >> s) & 255) for s in (24, 16, 8, 0))
 
 
-def gp_remaining():
-    st, b = http("GET", "https://api.globalping.io/v1/limits", timeout=15)
-    try:
-        return json.loads(b)["rateLimit"]["measurements"]["create"]["remaining"]
-    except Exception:
-        return None
-
-
 def do_optimize(panel, token, state):
     """用 Globalping 国内三网探针测 CF IP（TCP 443 握手延迟）。
     免费额度每小时 250 次，所以每小时只测一小批：当前前 5 名 + 7 个新的，同一批用同一组探针。
     每个探针的延迟除以这批的中位数得到相对分，跨批累积，按平均相对分排名。"""
     host = state.get("cf_host")
     if not host:
-        return
-    left = gp_remaining()
-    if left is not None and left < OPT_COST + 50:
-        log(f"优选：Globalping 额度剩 {left}，这小时跳过")
-        return
+        return True
+    if not gp_pick(OPT_COST + CHECK_COST):       # 留出一轮被墙检测的额度
+        log(f"优选：Globalping 额度不够，{GP_RETRY // 60} 分钟后再试")
+        return False
+    left = GP_STAT["left"]
     score = state.setdefault("cfscore", {})
     now_ = time.time()
     for ip in [k for k, v in score.items() if now_ - v["at"] > 3 * 86400]:
@@ -689,13 +726,14 @@ def do_optimize(panel, token, state):
 
     def start(ip, loc):
         st, b = http("POST", GP, {"type": "ping", "target": ip, "locations": loc,
-                                  "measurementOptions": {"protocol": "TCP", "port": 443, "packets": 3}})
+                                  "measurementOptions": {"protocol": "TCP", "port": 443, "packets": 3}}, gp_hdr())
         return json.loads(b).get("id") if st in (200, 202) else None
 
     first = start(batch[0], [{"asn": a, "limit": 1} for a in (4134, 4837, 9808)]) or start(batch[0], [{"country": "CN", "limit": 3}])
     if not first:
-        log("优选：Globalping 拒绝了请求，下次再试")
-        return
+        log(f"优选：Globalping 拒绝了请求，{GP_RETRY // 60} 分钟后再试")
+        GP_STAT["low_at"] = int(time.time())
+        return False
     ids = [(batch[0], first)] + [(ip, start(ip, first)) for ip in batch[1:]]   # 后面的复用第一批的探针
     time.sleep(8)
     res = {}                         # ip -> {探针: (延迟, 丢包率)}
@@ -710,7 +748,7 @@ def do_optimize(panel, token, state):
     probes = {k for v in res.values() for k in v}
     if not probes:
         log("优选：这一批没有拿到结果")
-        return
+        return True
     med = {}
     for k in probes:
         vals = sorted(v[k][0] for v in res.values() if k in v and v[k][0])
@@ -733,11 +771,12 @@ def do_optimize(panel, token, state):
     best = rank_cf(score)
     if not best:
         log("优选：还没有可用 IP")
-        return
+        return True
     out = [{"ip": ip, "ms": score[ip].get("ms", 0)} for ip in best[:10]]
     st, _ = http("POST", panel + "/api/agent/cfips", {"list": out}, {"authorization": "Bearer " + token})
     log(f"优选：国内 {len(probes)} 个探针测了 {len(batch)} 个，累计 {len(score)} 个，前 5：" +
         "，".join(f"{x['ip']} {x['ms']}ms" for x in out[:5]) + f"，上报 {st}")
+    return True
 
 
 def rank_cf(score):
@@ -795,6 +834,7 @@ def build_pool(panel, token, state):
 
 # ---------------- 主循环 ----------------
 def main():
+    global GP_TOKEN
     conf = load(CONF, None)
     if not conf or not conf.get("panel") or not conf.get("token"):
         sys.exit(f"缺少配置 {CONF}")
@@ -825,7 +865,8 @@ def main():
                 "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(),
                 "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
                 "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
-                "want_config": not state.get("routes"), "error": err, "lands": state.get("lands") or {}, "relays": state.get("relays") or {},
+                "want_config": not state.get("routes"), "error": err,
+                "gp": {"auth": GP_STAT["auth"], "bad": GP_STAT["bad"], "low_at": GP_STAT["low_at"]}, "lands": state.get("lands") or {}, "relays": state.get("relays") or {},
                 "targets": {k: v for k, v in state.get("targets", {}).items() if k != "candidates"} |
                            {"candidates": [{kk: c[kk] for kk in ("host", "ok", "ms", "why")} for c in state.get("targets", {}).get("candidates", [])][:25]},
             }
@@ -837,6 +878,9 @@ def main():
             if st != 200:
                 raise RuntimeError(f"连接面板失败：{st} {b[:200]!r}")
             resp = json.loads(b)
+            if (resp.get("gp_token") or "") != GP_TOKEN:
+                GP_TOKEN = resp.get("gp_token") or ""
+                GP_STAT["bad"] = False
             if resp.get("config"):
                 try:
                     old = state.get("last_cfg") or {}
@@ -884,14 +928,12 @@ def main():
                 next_traffic = time.time() + TRAFFIC_EVERY
                 report_traffic(panel, token)
             if time.time() >= next_check:
-                next_check = time.time() + CHECK_EVERY
-                do_check(panel, token, state, ip)
+                next_check = time.time() + (CHECK_EVERY if do_check(panel, token, state, ip) else GP_RETRY)
             if time.time() >= next_pool and state.get("cf_host"):
                 next_pool = time.time() + POOL_EVERY
                 build_pool(panel, token, state)
             if time.time() >= next_opt:
-                next_opt = time.time() + OPT_EVERY
-                do_optimize(panel, token, state)
+                next_opt = time.time() + (OPT_EVERY if do_optimize(panel, token, state) else GP_RETRY)
         except Exception as e:
             err = str(e)[:300]
             log("出错：", err)
