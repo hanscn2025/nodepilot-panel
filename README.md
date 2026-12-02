@@ -8,6 +8,7 @@
 - **订阅自动适配客户端**：v2rayN / Shadowrocket / Clash Meta (mihomo) / sing-box
 - **多用户**：流量限额、到期时间、Telegram 告警
 - **加速线路**：国内直连慢时，经自己的中转 VPS、转发服务或机场节点连到节点，自动加到订阅里
+- **在面板里更新**：面板一键更新，VPS 上的 Agent 自动升级
 
 ## 部署
 
@@ -42,13 +43,16 @@
 | 功能 | 在哪设置 | 作用 |
 |---|---|---|
 | CDN 线路 | 添加节点时填「CDN 域名」 | IP 受限时的备用线路，需要一个托管在 Cloudflare 的域名 |
+| 加速线路 | 加速线路 → 添加 | 国内直连慢时用：自己的中转 VPS、端口转发服务，或用机场节点做前置（机场前置只在 Clash 订阅里出现） |
+| 两步验证 | 设置 → 账号安全 | 登录时额外输入验证器 App 里的 6 位码 |
 | Telegram 告警 | 设置 → 通知 | 节点离线、IP 受限、有人登录面板时通知你 |
 | 自动改 DNS | 设置 → 集成 | VPS 换 IP 后自动更新 CDN 域名的解析 |
+| 备份 | 设置 → 备份 | 导出节点、用户、线路等配置，换 Cloudflare 账号或重装时导入。备份里不含面板密码 |
 
 ## 更新
 
-- **面板**：把本仓库的最新代码更新到你部署时创建的仓库，Cloudflare 会自动重新部署，数据库结构自动升级。
-- **Agent**：在 VPS 上运行：
+- **面板**：设置 → 更新。第一次使用要填部署时创建的 GitHub 仓库，以及一个只授权这个仓库、Contents 可读写的令牌（GitHub → Settings → Developer settings → Fine-grained tokens）。之后有新版本时点「立即更新」，Cloudflare 会在 1～2 分钟内自动重新部署，数据库结构自动升级。
+- **Agent**：默认有新版本时自动升级（可在 设置 → 更新 里关闭）。很旧的 Agent 不支持自动升级，节点卡片会提示，在 VPS 上运行一次：
 
   ```bash
   curl -fsSL https://<你的面板地址>/install.sh | bash -s -- --update https://<你的面板地址>
@@ -59,5 +63,7 @@
 **节点一直显示「待安装」**：确认命令是用 root 运行的；VPS 要能访问你的面板地址和 GitHub（下载 Xray）。查看日志：`journalctl -u nodepilot-agent -f`。
 
 **订阅更新失败**：多半是用了 `workers.dev` 地址，按第 3 步绑定自己的域名。
+
+**更新失败，提示令牌无效或没有权限**：令牌要授权到部署时创建的那个仓库，并给 Contents 读写权限；令牌过期后重新生成填一次。
 
 **忘记面板密码**：在 Cloudflare 后台 → D1 → nodepilot → 控制台，执行 `DELETE FROM settings WHERE k='pw'`，再打开面板重新设置。
