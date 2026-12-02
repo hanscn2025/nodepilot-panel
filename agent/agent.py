@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""NodePilot agent —— 在 VPS 上运行，管理自己的 xray，定时检测是否被墙、做 Cloudflare IP 优选。
+
+只往外连面板（HTTPS），不开任何管理端口。面板只能下发结构化配置（线路、端口、用户），
+agent 不执行面板发来的任意命令。
+
+配置：/etc/nodepilot/agent.json  {"panel": "https://np.example.com", "token": "..."}
+运行：systemd 服务 nodepilot-agent（install.sh 会装好）
+"""
+import concurrent.futures, hashlib, io, json, os, platform, random, re, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
+
+VERSION = "0.11.0"
+CONF = "/etc/nodepilot/agent.json"
+STATE_DIR = "/var/lib/nodepilot"
+STATE = f"{STATE_DIR}/state.json"
+XRAY_DIR = "/opt/nodepilot"
+XRAY = f"{XRAY_DIR}/np-xray"          # 改名，方便和 3x-ui 的 xray 区分
+XRAY_CONF = f"{STATE_DIR}/xray.json"
+XRAY_CONF_NEW = f"{STATE_DIR}/xray.new.json"   # 扩展名必须是 .json，xray 靠它识别格式
+CERT, KEY = f"{STATE_DIR}/cf.crt", f"{STATE_DIR}/cf.key"
+HY_CERT, HY_KEY = f"{STATE_DIR}/hy2.crt", f"{STATE_DIR}/hy2.key"
+API_PORT = 10885                      # xray 统计接口，只监听 127.0.0.1
+TRAFFIC_EVERY = 60
+XRAY_UNIT = "nodepilot-xray"
+UA = f"nodepilot-agent/{VERSION}"
+
+HELLO_EVERY = 30
+CHECK_EVERY = 60 * 60
+OPT_EVERY = 60 * 60          # 每小时测一小批 CF IP（Globalping 免费额度有限）
+OPT_NEW = 7
+OPT_COST = 12 * 3
+POOL_EVERY = 12 * 60 * 60     # 每 12 小时刷新一次优选候选池（VPS 上筛掉不能用的 IP）
+GP = "https://api.globalping.io/v1/measurements"
+
+# Reality 伪装站点候选。要求：TLS1.3、支持 X25519MLKEM768（Xray 26.9.8+ 需要）、证书含该域名、支持 h2，
+# 并且在本机用临时 Reality 服务端+客户端真实连通过，才会采用。面板里还能加自定义候选。
+REALITY_SNI = ["www.microsoft.com", "www.apple.com", "swdist.apple.com", "www.icloud.com", "dl.google.com",
+               "www.amazon.com", "addons.mozilla.org", "www.nvidia.com", "www.cisco.com", "www.tesla.com",
+               "www.samsung.com", "www.intel.com", "www.oracle.com", "www.yahoo.com", "www.amd.com"]
+LAND_EVERY = 10 * 60          # 每 10 分钟检测一次 SOCKS5 落地
+TARGET_EVERY = 10 * 60        # 每 10 分钟检查一次当前伪装站点
+TARGET_FAILS = 3              # 连续失败几次就自动换
+SCAN_EVERY = 24 * 3600        # 每天重新扫描一次全部候选，刷新备用列表
+CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.96.0/20", "190.93.240.0/20",
+             "173.245.48.0/20", "141.101.64.0/18", "108.162.192.0/18"]
+ASN = {4134: "ct", 4812: "ct", 4809: "ct", 4837: "cu", 17621: "cu", 17816: "cu", 4808: "cu",
+       9929: "cu", 9808: "cm", 56040: "cm", 56041: "cm", 56042: "cm", 56044: "cm", 56046: "cm", 24400: "cm"}
+
+
+def log(*a):
+    print(time.strftime("%F %T"), *a, flush=True)
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save(path, data, mode=0o600):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def http(method, url, data=None, headers=None, timeout=30):
+    h = {"user-agent": UA, **(headers or {})}
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["content-type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:
+        return 0, str(e).encode()
+
+
+def sh(*cmd, check=False):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+# ---------------- xray 安装 ----------------
+def ensure_xray():
+    if os.path.exists(XRAY):
+        return
+    log("下载 xray …")
+    st, body = http("GET", "https://api.github.com/repos/XTLS/Xray-core/releases/latest")
+    if st != 200:
+        raise RuntimeError("取不到 xray 最新版本")
+    tag = json.loads(body)["tag_name"]
+    arch = "arm64-v8a" if platform.machine().lower() in ("aarch64", "arm64") else "64"
+    base = f"https://github.com/XTLS/Xray-core/releases/download/{tag}/Xray-linux-{arch}.zip"
+    st, z = http("GET", base, timeout=120)
+    st2, dgst = http("GET", base + ".dgst")
+    if st != 200 or st2 != 200:
+        raise RuntimeError("下载 xray 失败")
+    want = re.search(rb"SHA2-256=\s*([0-9a-f]{64})", dgst)
+    if not want or hashlib.sha256(z).hexdigest() != want.group(1).decode():
+        raise RuntimeError("xray 校验失败")
+    os.makedirs(XRAY_DIR, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(z)) as zf:
+        for name in ("xray", "geoip.dat", "geosite.dat"):
+            with zf.open(name) as src, open(f"{XRAY_DIR}/{'np-xray' if name == 'xray' else name}", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    os.chmod(XRAY, 0o755)
+    log("xray 已安装：", tag)
+
+
+def xray_version():
+    if not os.path.exists(XRAY):
+        return ""
+    m = re.search(r"Xray (\S+)", sh(XRAY, "version").stdout)
+    return m.group(1) if m else ""
+
+
+def xray_running():
+    return sh("systemctl", "is-active", "--quiet", XRAY_UNIT).returncode == 0
+
+
+# ---------------- 生成配置 ----------------
+def gen_x25519():
+    out = sh(XRAY, "x25519", check=True).stdout
+    priv = re.search(r"Private\s*Key:\s*(\S+)", out, re.I)
+    pub = re.search(r"(?:Public\s*Key|Password)[^:]*:\s*(\S+)", out, re.I)
+    if not priv or not pub:
+        raise RuntimeError("xray x25519 输出无法识别")
+    return priv.group(1), pub.group(1)
+
+
+def h2_latency(host):
+    """TLS1.3 + ALPN h2 握手耗时（毫秒），不满足返回 None"""
+    try:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_alpn_protocols(["h2"])
+        t0 = time.time()
+        with socket.create_connection((host, 443), timeout=4) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as t:
+                if t.selected_alpn_protocol() != "h2":
+                    return None
+        return round((time.time() - t0) * 1000)
+    except Exception:
+        return None
+
+
+def probe_target(host):
+    """用 xray tls ping 检查一个伪装站点，返回 {host, ok, ms, pq, why}"""
+    res = {"host": host, "ok": False, "ms": None, "pq": False, "why": ""}
+    try:
+        out = subprocess.run([XRAY, "tls", "ping", host], capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        res["why"] = "检测超时"
+        return res
+    part = out.split("Pinging with SNI", 1)[1] if "Pinging with SNI" in out else ""
+    if "Handshake succeeded" not in part:
+        res["why"] = "握手失败"
+        return res
+    if "TLS 1.3" not in part:
+        res["why"] = "不支持 TLS 1.3"
+        return res
+    res["pq"] = bool(re.search(r"Post-Quantum key exchange:\s+true", part))
+    if not res["pq"]:
+        res["why"] = "不支持 X25519MLKEM768"
+        return res
+    m = re.search(r"allowed domains:\s+\[(.*?)\]", part)
+    names = (m.group(1).split() if m else [])
+    if not any(n == host or (n.startswith("*.") and host.endswith(n[1:]) and host.count(".") == n.count(".")) for n in names):
+        res["why"] = "证书不含该域名"
+        return res
+    ms = h2_latency(host)
+    if ms is None:
+        res["why"] = "不支持 h2"
+        return res
+    res.update(ok=True, ms=ms)
+    return res
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def real_test(host):
+    """在本机临时起 Reality 服务端 + 客户端，真的连一次，确认这个伪装站点能用"""
+    import uuid as _uuid
+    priv, pub = gen_x25519()
+    uid, sp, cp = str(_uuid.uuid4()), free_port(), free_port()
+    srv = {"log": {"loglevel": "none"}, "inbounds": [{"listen": "127.0.0.1", "port": sp, "protocol": "vless",
+           "settings": {"decryption": "none", "clients": [{"id": uid, "flow": "xtls-rprx-vision"}]},
+           "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
+               "dest": f"{host}:443", "serverNames": [host], "privateKey": priv, "shortIds": ["a1b2"]}}}],
+           "outbounds": [{"protocol": "freedom"}]}
+    cli = {"log": {"loglevel": "none"}, "inbounds": [{"listen": "127.0.0.1", "port": cp, "protocol": "socks"}],
+           "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1", "port": sp,
+                         "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+                         "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
+                             "serverName": host, "fingerprint": "chrome", "publicKey": pub, "shortId": "a1b2"}}}]}
+    fs, fc = f"{STATE_DIR}/rt-s.json", f"{STATE_DIR}/rt-c.json"
+    save(fs, srv); save(fc, cli)
+    ps = subprocess.Popen([XRAY, "run", "-c", fs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pc = subprocess.Popen([XRAY, "run", "-c", fc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        r = subprocess.run(["curl", "-s", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-x", f"socks5h://127.0.0.1:{cp}",
+                            "https://www.cloudflare.com/cdn-cgi/trace"], capture_output=True, text=True, timeout=15)
+        return r.stdout.strip() == "200"
+    except Exception:
+        return False
+    finally:
+        for p in (ps, pc):
+            p.kill(); p.wait()
+        for p in (fs, fc):
+            try: os.remove(p)
+            except OSError: pass
+
+
+def scan_targets(state):
+    """检查全部候选，结果按延迟排序存进 state['targets']['candidates']"""
+    hosts = list(dict.fromkeys(REALITY_SNI + state.get("target_extra", [])))
+    res = [probe_target(h) for h in hosts]
+    res.sort(key=lambda x: (not x["ok"], x["ms"] or 99999))
+    t = state.setdefault("targets", {})
+    t["candidates"], t["scanned_at"] = res, int(time.time() * 1000)
+    log("伪装站点扫描：可用 " + "、".join(f"{x['host']}({x['ms']}ms)" for x in res if x["ok"])[:300])
+    return res
+
+
+def pick_sni(state, exclude=()):
+    """从候选里挑：检测通过 + 真实连通，按延迟优先"""
+    for c in scan_targets(state):
+        if c["ok"] and c["host"] not in exclude and real_test(c["host"]):
+            log(f"Reality 伪装站点：{c['host']}（{c['ms']}ms，真实测试通过）")
+            return c["host"]
+    raise RuntimeError("没有可用的 Reality 伪装站点")
+
+
+def check_targets(state, force_host=None):
+    """定时检查当前伪装站点；连续失败 TARGET_FAILS 次（或面板要求换成指定站点）就换。返回是否改了配置"""
+    changed = False
+    t = state.setdefault("targets", {})
+    for rid, k in state["keys"].items():
+        if "priv" not in k:
+            continue                      # 只处理 Reality
+        cur = k["sni"]
+        if force_host and force_host != cur:
+            if probe_target(force_host)["ok"] and real_test(force_host):
+                k["sni"], t["fails"], changed = force_host, 0, True
+                t["last_switch"] = {"from": cur, "to": force_host, "why": "手动指定", "at": int(time.time() * 1000)}
+            else:
+                t["last_error"] = f"{force_host} 没通过检测，未切换"
+            continue
+        r = probe_target(cur)
+        t["current"] = {**r, "at": int(time.time() * 1000)}
+        t["fails"] = 0 if r["ok"] else t.get("fails", 0) + 1
+        if t["fails"] >= TARGET_FAILS:
+            try:
+                new = pick_sni(state, exclude=(cur,))
+                k["sni"], t["fails"], changed = new, 0, True
+                t["last_switch"] = {"from": cur, "to": new, "why": f"连续 {TARGET_FAILS} 次检测失败：{r['why']}", "at": int(time.time() * 1000)}
+                log(f"伪装站点 {cur} 连续失败，已换成 {new}")
+            except Exception as e:
+                t["last_error"] = str(e)
+    return changed
+
+
+def ensure_cert():
+    if os.path.exists(CERT) and os.path.exists(KEY):
+        return
+    # 自签证书：Cloudflare 的 SSL 模式用“完全”（Full），不校验源站证书
+    sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+       "-days", "3650", "-subj", "/CN=nodepilot", "-keyout", KEY, "-out", CERT, check=True)
+    os.chmod(KEY, 0o600)
+
+
+def ensure_hy2_cert(sni):
+    """Hy2 用自签证书，客户端靠证书指纹（pinSHA256）校验，返回指纹"""
+    if not (os.path.exists(HY_CERT) and os.path.exists(HY_KEY)):
+        sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+           "-days", "3650", "-subj", f"/CN={sni}", "-addext", f"subjectAltName=DNS:{sni}",
+           "-keyout", HY_KEY, "-out", HY_CERT, check=True)
+        os.chmod(HY_KEY, 0o600)
+    der = ssl.PEM_cert_to_DER_cert(open(HY_CERT).read())
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, 64, 2))
+
+
+def build(cfg, state):
+    users = cfg["users"]
+    # 流量统计按 email 区分用户；走落地的派生用户 email 带上落地编号，路由按它分流
+    em = lambda u: f"u{u['id']}" + (f"-l{u['lid']}" if u.get("lid") else "")
+    inbounds, extra_rules = [], []
+    for r in cfg["routes"]:
+        rid = str(r["id"])
+        if r["kind"] == "reality":
+            k = state["keys"].get(rid)
+            if not k:
+                priv, pub = gen_x25519()
+                k = state["keys"][rid] = {"priv": priv, "pbk": pub, "sni": pick_sni(state)}
+            inbounds.append({
+                "tag": f"reality-{rid}", "listen": "0.0.0.0", "port": r["port"], "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [
+                    {"id": u["uuid"], "flow": "xtls-rprx-vision", "email": em(u)} for u in users]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
+                    "dest": f"{k['sni']}:443", "serverNames": [k["sni"]], "privateKey": k["priv"],
+                    "shortIds": [r["params"].get("sid", "")]}},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            })
+        elif r["kind"] == "cf":
+            ensure_cert()
+            inbounds.append({
+                "tag": f"cf-{rid}", "listen": "0.0.0.0", "port": r["port"], "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [
+                    {"id": u["uuid"], "email": em(u)} for u in users]},
+                "streamSettings": {"network": "xhttp", "security": "tls",
+                                   "tlsSettings": {"alpn": ["h2", "http/1.1"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                                   "xhttpSettings": {"path": r["params"]["path"], "mode": "auto"}},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            })
+        elif r["kind"] == "cfws":
+            ensure_cert()
+            inbounds.append({
+                "tag": f"cfws-{rid}", "listen": "0.0.0.0", "port": r["port"], "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [{"id": u["uuid"], "email": em(u)} for u in users]},
+                "streamSettings": {"network": "ws", "security": "tls",
+                                   "tlsSettings": {"alpn": ["http/1.1"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                                   "wsSettings": {"path": r["params"]["path"]}},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            })
+        elif r["kind"] == "socks":
+            # SOCKS5 落地（给中转机用）：用户名密码认证；allow 非空时只放行这些来源 IP，其余连上也会被路由丢弃
+            p = r["params"]
+            tag = f"socks-{rid}"
+            st = {"auth": "password", "accounts": [{"user": p["user"], "pass": p["pass"]}], "udp": True}
+            if state.get("public_ip"):
+                st["ip"] = state["public_ip"]          # UDP 转发回包要用公网 IP
+            inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": r["port"], "protocol": "socks", "settings": st,
+                             "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}})
+            if p.get("allow"):
+                extra_rules += [{"type": "field", "inboundTag": [tag], "source": p["allow"], "outboundTag": "direct"},
+                                {"type": "field", "inboundTag": [tag], "outboundTag": "block"}]
+            else:
+                extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
+        elif r["kind"] == "hy2":
+            sni = r["params"].get("sni") or "www.bing.com"
+            state["keys"][rid] = {"pin": ensure_hy2_cert(sni), "sni": sni}
+            inbounds.append({
+                "tag": f"hy2-{rid}", "listen": "0.0.0.0", "port": r["port"], "protocol": "hysteria",
+                "settings": {"version": 2, "clients": [{"auth": u["uuid"], "email": em(u)} for u in users]},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                                   "tlsSettings": {"alpn": ["h3"], "certificates": [{"certificateFile": HY_CERT, "keyFile": HY_KEY}]},
+                                   "hysteriaSettings": {"version": 2}},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            })
+    # 给别的节点做中转：端口转发（dokodemo-door）到落地的 Reality 端口，不解密，流量记到本节点
+    for x in cfg.get("relays_in") or []:
+        tag = f"relay-{int(x['id'])}"
+        inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": int(x["port"]), "protocol": "dokodemo-door",
+                         "settings": {"address": x["dest"], "port": int(x["dport"]), "network": "tcp"}})
+        extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
+    # SOCKS5 落地出口：派生用户的流量从对应落地出去
+    outbounds = [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
+    land_rules = []
+    for l in cfg.get("lands") or []:
+        srv = {"address": l["host"], "port": int(l["port"])}
+        if l.get("user"):
+            srv["users"] = [{"user": l["user"], "pass": l.get("pass", "")}]
+        outbounds.append({"tag": f"land-{l['id']}", "protocol": "socks", "settings": {"servers": [srv]}})
+        emails = [em(u) for u in users if u.get("lid") == l["id"]]
+        if emails:
+            land_rules.append({"type": "field", "user": emails, "outboundTag": f"land-{l['id']}"})
+    return {
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "api": {"tag": "api", "listen": f"127.0.0.1:{API_PORT}", "services": ["StatsService"]},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+                   "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"rules": [
+            {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"},
+            {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
+            *land_rules,
+            *extra_rules,
+        ]},
+    }
+
+
+def apply(cfg, state):
+    ensure_xray()
+    state["target_extra"] = [h for h in cfg.get("target_extra", []) if re.fullmatch(r"[a-z0-9.-]{4,100}", h)]
+    conf = build(cfg, state)
+    save(XRAY_CONF_NEW, conf, 0o600)
+    t = sh(XRAY, "run", "-test", "-c", XRAY_CONF_NEW)
+    if t.returncode:
+        raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])
+    os.replace(XRAY_CONF_NEW, XRAY_CONF)
+    sh("systemctl", "restart", XRAY_UNIT, check=True)
+    time.sleep(2)
+    if not xray_running():
+        raise RuntimeError("xray 启动失败：" + sh("journalctl", "-u", XRAY_UNIT, "-n", "5", "--no-pager").stdout[-300:])
+    open_firewall([(r["port"], "udp" if r["kind"] == "hy2" else "tcp") for r in cfg["routes"]] +
+                  [(int(x["port"]), "tcp") for x in cfg.get("relays_in") or []])
+    state["applied_version"] = cfg["version"]
+    state["last_cfg"] = cfg
+    state["routes"] = cfg["routes"]
+    state["cf_host"] = cfg.get("cf_host")
+    state["keys"] = {k: v for k, v in state["keys"].items() if k in {str(r["id"]) for r in cfg["routes"]}}
+    save(STATE, state)
+    log(f"已应用配置 v{cfg['version']}：" + "，".join([f"{r['kind']}:{r['port']}" for r in cfg["routes"]] +
+                                                     [f"中转:{x['port']}→{x['dest']}:{x['dport']}" for x in cfg.get("relays_in") or []]))
+
+
+def open_firewall(ports):
+    if shutil.which("ufw") and "Status: active" in sh("ufw", "status").stdout:
+        for p, proto in ports:
+            sh("ufw", "allow", f"{p}/{proto}")
+    elif shutil.which("firewall-cmd") and sh("firewall-cmd", "--state").returncode == 0:
+        for p, proto in ports:
+            sh("firewall-cmd", "--permanent", f"--add-port={p}/{proto}")
+        sh("firewall-cmd", "--reload")
+
+
+def busy_ports():
+    out = sh("ss", "-tulnpH").stdout   # TCP 和 UDP 都算（Hy2 用 UDP）
+    ports = set()
+    for line in out.splitlines():
+        if "np-xray" in line:
+            continue
+        parts = line.split()
+        m = re.search(r":(\d+)\s", (parts[4] if len(parts) > 4 else "") + " ")
+        if m:
+            ports.add(int(m.group(1)))
+    return sorted(ports)
+
+
+def public_ip():
+    for u in ("https://api.ipify.org", "https://ipv4.icanhazip.com"):
+        st, b = http("GET", u, timeout=8)
+        ip = b.decode(errors="ignore").strip()
+        if st == 200 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+            return ip
+    return ""
+
+
+# ---------------- 流量统计 ----------------
+PENDING = {}
+
+
+def do_traffic(panel, token):
+    r = sh(XRAY, "api", "statsquery", f"--server=127.0.0.1:{API_PORT}", "-reset")
+    if r.returncode == 0 and r.stdout.strip():
+        for st in json.loads(r.stdout).get("stat", []):
+            m = (re.fullmatch(r"user>>>u(\d+)(?:-l\d+)?>>>traffic>>>(uplink|downlink)", st.get("name", ""))
+                 or re.fullmatch(r"inbound>>>(?:socks|relay)-\d+>>>traffic>>>(uplink|downlink)()", st.get("name", "")))
+            if m and st.get("value"):
+                if m.re.pattern.startswith("inbound"):
+                    key, direction = "0", m.group(1)      # SOCKS5 落地没有用户，记到服务器（uid 0）
+                else:
+                    key, direction = m.group(1), m.group(2)
+                d = PENDING.setdefault(key, {"up": 0, "down": 0})
+                d["up" if direction == "uplink" else "down"] += int(st["value"])
+    if not PENDING:
+        return
+    items = [{"uid": int(k), **v} for k, v in PENDING.items()]
+    st, _ = http("POST", panel + "/api/agent/traffic", {"items": items}, {"authorization": "Bearer " + token})
+    if st == 200:
+        PENDING.clear()          # 上报失败就留着，下次一起报
+
+
+# ---------------- SOCKS5 落地检测 ----------------
+def test_land(l):
+    """直接经落地访问 ipify，拿到出口 IP 和耗时"""
+    cfgtxt = f'proxy = "socks5h://{l["host"]}:{int(l["port"])}"\n'
+    if l.get("user"):
+        esc = lambda x: x.replace("\\", "\\\\").replace('"', '\\"')
+        cfgtxt += f'proxy-user = "{esc(l["user"])}:{esc(l.get("pass", ""))}"\n'
+    r = subprocess.run(["curl", "-s", "-m", "12", "-K", "-", "-w", "\n%{http_code} %{time_total}", "https://api.ipify.org"],
+                       input=cfgtxt, capture_output=True, text=True)
+    out = r.stdout.strip().splitlines()
+    res = {"ok": False, "ip": "", "ms": 0, "err": "", "at": int(time.time() * 1000)}
+    if r.returncode == 0 and len(out) >= 2 and out[-1].startswith("200 "):
+        ip = out[-2].strip()
+        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+            res.update(ok=True, ip=ip, ms=round(float(out[-1].split()[1]) * 1000))
+            return res
+    res["err"] = {5: "解析不了落地地址", 7: "连不上落地", 28: "超时", 97: "落地拒绝（账号密码不对？）"}.get(r.returncode, f"失败（curl {r.returncode}）")
+    return res
+
+
+def check_lands(state):
+    lands = (state.get("last_cfg") or {}).get("lands") or []
+    if not lands:
+        state["lands"] = {}
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        res = dict(zip([str(l["id"]) for l in lands], ex.map(test_land, lands)))
+    state["lands"] = res
+    log("落地检测：" + "，".join(f"#{k} {'通 ' + v['ip'] + ' ' + str(v['ms']) + 'ms' if v['ok'] else v['err']}" for k, v in res.items()))
+
+
+# ---------------- 中转入口检测 ----------------
+def test_relay(x, sni):
+    """经中转入口和本机的 Reality 做 TLS 握手：Reality 会把未认证的握手交给目标站，能拿到证书就说明 入口 → 中转 → 本机 整条通"""
+    res = {"ok": False, "ms": 0, "err": "", "at": int(time.time() * 1000)}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    t0 = time.time()
+    try:
+        with socket.create_connection((x["host"], int(x["port"])), timeout=8) as raw:
+            with ctx.wrap_socket(raw, server_hostname=sni) as t:
+                t.do_handshake()
+        res.update(ok=True, ms=round((time.time() - t0) * 1000))
+    except socket.timeout:
+        res["err"] = "超时"
+    except ConnectionRefusedError:
+        res["err"] = "入口拒绝连接"
+    except socket.gaierror:
+        res["err"] = "解析不了入口地址"
+    except (ssl.SSLError, ConnectionResetError, OSError) as e:
+        res["err"] = "握手失败（转发目标不对？）" if isinstance(e, (ssl.SSLError, ConnectionResetError)) else f"连接失败：{str(e)[:60]}"
+    return res
+
+
+def check_relays(state):
+    cfg = state.get("last_cfg") or {}
+    checks = cfg.get("relay_checks") or []
+    re_route = next((r for r in cfg.get("routes") or [] if r["kind"] == "reality"), None)
+    sni = (state["keys"].get(str(re_route["id"])) or {}).get("sni") if re_route else None
+    if not checks or not sni:
+        state["relays"] = {}
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        res = dict(zip([str(x["id"]) for x in checks], ex.map(lambda x: test_relay(x, sni), checks)))
+    state["relays"] = res
+    log("中转检测：" + "，".join(f"#{k} {'通 ' + str(v['ms']) + 'ms' if v['ok'] else v['err']}" for k, v in res.items()))
+
+
+# ---------------- 被墙检测（Globalping） ----------------
+def gp_start(target, port, locations):
+    st, b = http("POST", GP, {"type": "ping", "target": target, "locations": locations,
+                              "measurementOptions": {"protocol": "TCP", "port": port, "packets": 3}})
+    return json.loads(b).get("id") if st in (200, 202) else None
+
+
+def gp_result(mid, kind="ping"):
+    for _ in range(30):
+        st, b = http("GET", f"{GP}/{mid}")
+        if st == 200:
+            d = json.loads(b)
+            if d.get("status") == "finished":
+                return d
+        time.sleep(2)
+    return None
+
+
+def ping_stats(d):
+    ok = tot = 0
+    for r in (d or {}).get("results", []):
+        x = r.get("result", {})
+        if x.get("status") != "finished":
+            continue
+        tot += 1
+        s = x.get("stats") or {}
+        if s.get("loss") is not None and s["loss"] < 100:
+            ok += 1
+    return ok, tot
+
+
+def do_check(panel, token, state, ip):
+    reality = next((r for r in state.get("routes", []) if r["kind"] == "reality"), None)
+    if not ip or not reality:
+        return
+    cn = [{"country": "CN", "limit": 10}]
+    intl = [{"magic": "HK", "limit": 2}, {"magic": "JP", "limit": 2}, {"magic": "SG", "limit": 2}, {"magic": "US", "limit": 2}]
+    ports = [22, reality["port"]]
+    ctrl = gp_start("www.baidu.com", 443, cn)
+    ids = {p: (gp_start(ip, p, cn), gp_start(ip, p, intl)) for p in ports}
+    if not ctrl or not all(a and b for a, b in ids.values()):
+        log("Globalping 拒绝了检测请求（可能额度用完），下次再试")
+        return
+    c_ok, c_tot = ping_stats(gp_result(ctrl))
+    results = []
+    for p, (a, b) in ids.items():
+        cn_ok, cn_tot = ping_stats(gp_result(a))
+        in_ok, in_tot = ping_stats(gp_result(b))
+        results.append({"port": p, "cn_ok": cn_ok, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot})
+    st, b = http("POST", panel + "/api/agent/check", {"results": results, "ctrl_ok": c_ok, "ctrl_tot": c_tot},
+                 {"authorization": "Bearer " + token})
+    v = json.loads(b).get("verdict") if st == 200 else f"上报失败 {st}"
+    log("被墙检测：", " ".join(f"{x['port']}:国内{x['cn_ok']}/{x['cn_tot']} 海外{x['in_ok']}/{x['in_tot']}" for x in results), "→", v)
+
+
+# ---------------- Cloudflare IP 优选 ----------------
+def rand_ip(cidr):
+    base, bits = cidr.split("/")
+    b = 0
+    for x in base.split("."):
+        b = b * 256 + int(x)
+    while True:
+        n = b + random.randrange(2 ** (32 - int(bits)))
+        if n % 256 not in (0, 255):
+            return ".".join(str((n >> s) & 255) for s in (24, 16, 8, 0))
+
+
+def gp_remaining():
+    st, b = http("GET", "https://api.globalping.io/v1/limits", timeout=15)
+    try:
+        return json.loads(b)["rateLimit"]["measurements"]["create"]["remaining"]
+    except Exception:
+        return None
+
+
+def do_optimize(panel, token, state):
+    """用 Globalping 国内三网探针测 CF IP（TCP 443 握手延迟）。
+    免费额度每小时 250 次，所以每小时只测一小批：当前前 5 名 + 7 个新的，同一批用同一组探针。
+    每个探针的延迟除以这批的中位数得到相对分，跨批累积，按平均相对分排名。"""
+    host = state.get("cf_host")
+    if not host:
+        return
+    left = gp_remaining()
+    if left is not None and left < OPT_COST + 50:
+        log(f"优选：Globalping 额度剩 {left}，这小时跳过")
+        return
+    score = state.setdefault("cfscore", {})
+    now_ = time.time()
+    for ip in [k for k, v in score.items() if now_ - v["at"] > 3 * 86400]:
+        del score[ip]
+    top = rank_cf(score)[:5]
+    n_new = 20 if left is not None and left >= 200 else OPT_NEW      # 额度充裕时多测一些
+    pool = [ip for ip in state.get("pool") or [] if ip not in score]
+    random.shuffle(pool)
+    if len(pool) < n_new:            # 池里的都测过了，就重测最久没测的
+        pool += sorted((ip for ip in score if ip not in top), key=lambda ip: score[ip]["at"])
+    while len(pool) < n_new:
+        pool.append(rand_ip(random.choice(CF_RANGES)))
+    batch = top + [ip for ip in pool if ip not in top][:n_new]
+
+    def start(ip, loc):
+        st, b = http("POST", GP, {"type": "ping", "target": ip, "locations": loc,
+                                  "measurementOptions": {"protocol": "TCP", "port": 443, "packets": 3}})
+        return json.loads(b).get("id") if st in (200, 202) else None
+
+    first = start(batch[0], [{"asn": a, "limit": 1} for a in (4134, 4837, 9808)]) or start(batch[0], [{"country": "CN", "limit": 3}])
+    if not first:
+        log("优选：Globalping 拒绝了请求，下次再试")
+        return
+    ids = [(batch[0], first)] + [(ip, start(ip, first)) for ip in batch[1:]]   # 后面的复用第一批的探针
+    time.sleep(8)
+    res = {}                         # ip -> {探针: (延迟, 丢包率)}
+    for ip, mid in ids:
+        d = gp_result(mid) if mid else None
+        for r in (d or {}).get("results", []):
+            pr, x = r.get("probe", {}), r.get("result", {})
+            k = f"{pr.get('asn')}-{pr.get('city')}"
+            st_ = x.get("stats") or {}
+            if x.get("status") == "finished" and st_.get("loss") is not None:
+                res.setdefault(ip, {})[k] = (st_.get("avg"), st_["loss"] / 100)
+    probes = {k for v in res.values() for k in v}
+    if not probes:
+        log("优选：这一批没有拿到结果")
+        return
+    med = {}
+    for k in probes:
+        vals = sorted(v[k][0] for v in res.values() if k in v and v[k][0])
+        med[k] = vals[len(vals) // 2] if vals else None
+    for ip in batch:
+        r = res.get(ip, {})
+        rel, ms, loss = [], [], []
+        for k in probes:
+            avg, ls = r.get(k, (None, 1.0))
+            loss.append(ls)
+            if avg and med[k]:
+                rel.append(avg / med[k]); ms.append(avg)
+        e = score.setdefault(ip, {"r": [], "l": []})
+        e["r"] = (e["r"] + [sum(rel) / len(rel) if rel else 9])[-6:]
+        e["l"] = (e["l"] + [sum(loss) / len(loss)])[-6:]
+        if ms:
+            e["ms"] = round(sum(ms) / len(ms))
+        e["at"] = now_
+    save(STATE, state)
+    best = rank_cf(score)
+    if not best:
+        log("优选：还没有可用 IP")
+        return
+    out = [{"ip": ip, "ms": score[ip].get("ms", 0)} for ip in best[:10]]
+    st, _ = http("POST", panel + "/api/agent/cfips", {"list": out}, {"authorization": "Bearer " + token})
+    log(f"优选：国内 {len(probes)} 个探针测了 {len(batch)} 个，累计 {len(score)} 个，前 5：" +
+        "，".join(f"{x['ip']} {x['ms']}ms" for x in out[:5]) + f"，上报 {st}")
+
+
+def rank_cf(score):
+    ok = [ip for ip, v in score.items() if v.get("ms") and sum(v["l"]) / len(v["l"]) < 0.34]
+    return sorted(ok, key=lambda ip: sum(score[ip]["r"]) / len(score[ip]["r"]))
+
+
+# ---------------- 优选候选池 ----------------
+def cf_ip_ok(ip, host):
+    """从 VPS 连这个 CF IP，用我们的域名做 SNI 取 /cdn-cgi/trace：能回 h=域名 说明这个 IP 能给我们的域名服务"""
+    try:
+        with socket.create_connection((ip, 443), timeout=3) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as t:
+                t.settimeout(3)
+                t.sendall(f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                buf = b""
+                while len(buf) < 4096:
+                    d = t.recv(2048)
+                    if not d:
+                        break
+                    buf += d
+                return ("h=" + host).encode() in buf
+    except Exception:
+        return False
+
+
+def build_pool(panel, token, state):
+    """按网段均匀抽样再验证：每个 CF 网段都抽 90 个（不同 /24），各运营商快的网段都有代表；每段最多留 45 个"""
+    host = state.get("cf_host")
+    if not host:
+        return
+    cands = {}
+    for cidr in CF_RANGES:
+        nblk = 2 ** max(0, 24 - int(cidr.split("/")[1]))   # 这个网段有多少个 /24
+        seen, blks = set(), set()
+        while len(seen) < 90:
+            ip = rand_ip(cidr)
+            blk = ip.rsplit(".", 1)[0]
+            if blk not in blks or len(blks) >= min(nblk, 90):   # 先每个 /24 各一个，/24 用完了再随便抽
+                seen.add(ip); blks.add(blk)
+        cands[cidr] = list(seen)
+    flat = [(c, ip) for c, ips in cands.items() for ip in ips]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=48) as ex:
+        oks = list(ex.map(lambda x: cf_ip_ok(x[1], host), flat))
+    good = {}
+    for (c, ip), ok in zip(flat, oks):
+        if ok and len(good.setdefault(c, [])) < 45:
+            good[c].append(ip)
+    out = [ip for ips in good.values() for ip in ips]
+    if len(out) >= 20:
+        state["pool"] = out
+        save(STATE, state)
+    log(f"候选池：验证 {len(flat)} 个，可用 {len(out)} 个（" + "，".join(f"{c} {len(v)}" for c, v in good.items()) + "）")
+
+
+# ---------------- 主循环 ----------------
+def main():
+    conf = load(CONF, None)
+    if not conf or not conf.get("panel") or not conf.get("token"):
+        sys.exit(f"缺少配置 {CONF}")
+    panel, token = conf["panel"].rstrip("/"), conf["token"]
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    state = load(STATE, {"applied_version": 0, "keys": {}})
+    state.setdefault("keys", {})
+    if state.get("agent_version") != VERSION:      # agent 升级后，用新版逻辑重新生成一次 xray 配置
+        state["applied_version"] = 0
+        state["agent_version"] = VERSION
+    ip, ip_at = "", 0
+    err = None
+    next_check = time.time() + 120
+    next_opt = time.time() + 180
+    next_pool = time.time() + 60
+    next_traffic = time.time() + TRAFFIC_EVERY
+    next_target = time.time() + 90
+    next_land = time.time() + 20
+    next_scan = 0 if not state.get("targets", {}).get("candidates") else time.time() + SCAN_EVERY
+    log(f"NodePilot agent {VERSION} 启动，面板 {panel}")
+
+    while True:
+        try:
+            if time.time() - ip_at > 300 or not ip:          # 每 5 分钟查一次公网 IP，手动换 IP 后能很快识别
+                ip, ip_at = public_ip() or ip, time.time()
+                state["public_ip"] = ip
+            hello = {
+                "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(),
+                "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
+                "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
+                "want_config": not state.get("routes"), "error": err, "lands": state.get("lands") or {}, "relays": state.get("relays") or {},
+                "targets": {k: v for k, v in state.get("targets", {}).items() if k != "candidates"} |
+                           {"candidates": [{kk: c[kk] for kk in ("host", "ok", "ms", "why")} for c in state.get("targets", {}).get("candidates", [])][:25]},
+            }
+            st, b = http("POST", panel + "/api/agent/hello", hello, {"authorization": "Bearer " + token})
+            if st == 401:
+                log("面板拒绝了令牌（可能已被重置），60 秒后重试")
+                time.sleep(60)
+                continue
+            if st != 200:
+                raise RuntimeError(f"连接面板失败：{st} {b[:200]!r}")
+            resp = json.loads(b)
+            if resp.get("config"):
+                try:
+                    old = state.get("last_cfg") or {}
+                    if (resp["config"].get("lands") or []) != (old.get("lands") or []) or \
+                            (resp["config"].get("relay_checks") or []) != (old.get("relay_checks") or []):
+                        next_land = time.time() + 5          # 落地有变化：xray 重启后马上测一次
+                    apply(resp["config"], state)
+                    err = None
+                    # 应用后立刻再报一次，把新生成的 Reality 公钥送回面板
+                    continue
+                except Exception as e:
+                    err = f"应用配置失败：{e}"
+                    log(err)
+            elif state.get("routes") and not xray_running():
+                sh("systemctl", "restart", XRAY_UNIT)
+            acts = resp.get("actions") or []
+            if "check" in acts:
+                next_check = 0
+            if "optimize" in acts:
+                next_opt = 0
+            if "test_lands" in acts or "test_relays" in acts:
+                next_land = 0
+            if time.time() >= next_land and state.get("last_cfg"):
+                next_land = time.time() + LAND_EVERY
+                check_lands(state)
+                check_relays(state)
+            if "refresh_ip" in acts:
+                ip_at = 0                                   # 下一轮立刻重新获取公网 IP
+            force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)
+            if "scan_targets" in acts and os.path.exists(XRAY):
+                scan_targets(state); save(STATE, state); next_scan = time.time() + SCAN_EVERY
+            if (force or time.time() >= next_target) and state.get("last_cfg") and os.path.exists(XRAY):
+                next_target = time.time() + TARGET_EVERY
+                if check_targets(state, force):
+                    apply(state["last_cfg"], state)          # 换了伪装站点：重建 xray 配置，下次心跳把新 SNI 报给面板
+                save(STATE, state)
+            if time.time() >= next_scan and os.path.exists(XRAY) and state.get("last_cfg"):
+                next_scan = time.time() + SCAN_EVERY
+                scan_targets(state); save(STATE, state)
+            if time.time() >= next_traffic and xray_running():
+                next_traffic = time.time() + TRAFFIC_EVERY
+                do_traffic(panel, token)
+            if time.time() >= next_check:
+                next_check = time.time() + CHECK_EVERY
+                do_check(panel, token, state, ip)
+            if time.time() >= next_pool and state.get("cf_host"):
+                next_pool = time.time() + POOL_EVERY
+                build_pool(panel, token, state)
+            if time.time() >= next_opt:
+                next_opt = time.time() + OPT_EVERY
+                do_optimize(panel, token, state)
+        except Exception as e:
+            err = str(e)[:300]
+            log("出错：", err)
+        time.sleep(HELLO_EVERY)
+
+
+if __name__ == "__main__":
+    main()

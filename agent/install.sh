@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# NodePilot agent 安装 / 更新
+#   curl -fsSL https://<面板域名>/install.sh | bash -s -- <令牌>
+# 只更新 agent 程序（不改令牌）：
+#   curl -fsSL https://<面板域名>/install.sh | bash -s -- --update <面板地址>
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "请用 root 运行"; exit 1; }
+command -v systemctl >/dev/null || { echo "需要 systemd 的系统（Debian / Ubuntu / CentOS / Rocky / Alma）"; exit 1; }
+case "$(uname -m)" in x86_64|amd64|aarch64|arm64) ;; *) echo "不支持的 CPU 架构：$(uname -m)"; exit 1;; esac
+need=()
+for c in curl python3 openssl ss; do command -v $c >/dev/null || need+=("$c"); done
+if (( ${#need[@]} )); then
+  echo "安装依赖：${need[*]}"
+  if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y -qq curl python3 openssl iproute2 ca-certificates >/dev/null
+  elif command -v dnf >/dev/null; then dnf install -y -q curl python3 openssl iproute ca-certificates
+  elif command -v yum >/dev/null; then yum install -y -q curl python3 openssl iproute ca-certificates
+  else echo "缺少 ${need[*]}，请先手动安装"; exit 1; fi
+  for c in curl python3 openssl ss; do command -v $c >/dev/null || { echo "依赖安装失败：$c"; exit 1; }; done
+fi
+
+if [[ "${1:-}" == "--update" ]]; then
+  PANEL="${2:?缺少面板地址}"
+else
+  TOKEN="${1:?用法：bash install.sh <令牌> [面板地址]}"
+  PANEL="${2:-__PANEL__}"
+fi
+PANEL="${PANEL%/}"
+[[ "$PANEL" == https://* ]] || { echo "面板地址不对：$PANEL"; exit 1; }
+
+mkdir -p /opt/nodepilot /etc/nodepilot /var/lib/nodepilot
+chmod 700 /etc/nodepilot /var/lib/nodepilot
+curl -fsSL "$PANEL/agent.py" -o /opt/nodepilot/agent.py.new
+python3 -m py_compile /opt/nodepilot/agent.py.new
+mv /opt/nodepilot/agent.py.new /opt/nodepilot/agent.py
+
+if [[ -n "${TOKEN:-}" ]]; then
+  umask 077
+  printf '{"panel": "%s", "token": "%s"}\n' "$PANEL" "$TOKEN" > /etc/nodepilot/agent.json
+fi
+
+cat > /etc/systemd/system/nodepilot-xray.service <<'EOF'
+[Unit]
+Description=NodePilot xray
+After=network-online.target
+[Service]
+ExecStart=/opt/nodepilot/np-xray run -c /var/lib/nodepilot/xray.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/nodepilot-agent.service <<'EOF'
+[Unit]
+Description=NodePilot agent
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/nodepilot/agent.py
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable nodepilot-xray >/dev/null 2>&1 || true
+systemctl enable --now nodepilot-agent >/dev/null
+systemctl restart nodepilot-agent
+echo "NodePilot agent 已安装并启动。查看日志：journalctl -u nodepilot-agent -f"

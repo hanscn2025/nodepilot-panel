@@ -1,0 +1,1207 @@
+// NodePilot 控制面：面板 + API + 订阅（Cloudflare Worker + D1）
+//
+// 环境：
+//   DB                  D1 绑定（唯一必需的配置；表结构在第一次请求时自动建好）
+//   ADMIN_PASSWORD_HASH 可选 secret，格式 "pbkdf2:<迭代次数>:<salt hex>:<hash hex>"。不设时第一次打开面板让用户设密码
+//   SESSION_SECRET      可选 secret；不设时自动生成并存进 D1
+
+import UI from "./ui.html";
+import AGENT from "../../agent/agent.py";
+import INSTALL from "../../agent/install.sh";
+import SCHEMA from "../schema.sql";
+
+const CF_PORTS = [2053, 2083, 2087, 2096, 8443];
+const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.96.0/20", "190.93.240.0/20",
+  "173.245.48.0/20", "141.101.64.0/18", "108.162.192.0/18"];
+const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
+const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
+const SESSION_TTL = 7 * 24 * 3600 * 1000;
+const enc = new TextEncoder();
+
+/* ---------------- 工具 ---------------- */
+const now = () => Date.now();
+const json = (data, status = 200, headers = {}) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers } });
+const bad = (msg, status = 400) => json({ error: msg }, status);
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const unhex = (s) => new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16)));
+function rand(n = 24) {
+  const b = crypto.getRandomValues(new Uint8Array(n));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, "x").replace(/\//g, "y").replace(/=+$/, "");
+}
+const randHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
+const randInt = (lo, hi) => lo + (crypto.getRandomValues(new Uint32Array(1))[0] % (hi - lo + 1));
+async function sha256(s) { return hex(await crypto.subtle.digest("SHA-256", enc.encode(s))); }
+async function hmac(key, msg) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", k, enc.encode(msg)));
+}
+function safeEq(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+async function pbkdf2(pw, saltHex, iter) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unhex(saltHex), iterations: iter }, k, 256));
+}
+async function makePwHash(pw) {
+  const salt = randHex(16), iter = 100000;
+  return `pbkdf2:${iter}:${salt}:${await pbkdf2(pw, salt, iter)}`;
+}
+async function checkPw(pw, stored) {
+  const [alg, iter, salt, h] = (stored || "").split(":");
+  if (alg !== "pbkdf2" || !h) return false;
+  return safeEq(await pbkdf2(pw, salt, +iter), h);
+}
+function b64(s) {
+  let bin = "";
+  enc.encode(s).forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin);
+}
+const ip4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+// SOCKS5 落地：支持 socks5://用户:密码@主机:端口、主机:端口:用户:密码、用户:密码@主机:端口、主机:端口
+const hostRe = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i;
+function parseSocks(str) {
+  let t = String(str || "").trim(), host, port, user = "", pass = "";
+  const m = t.match(/^socks(?:5h?|5)?:\/\/(?:([^:@]*)(?::([^@]*))?@)?([^:\/?#]+):(\d+)\/?(?:#.*)?$/i);
+  if (m) { user = decodeURIComponent(m[1] || ""); pass = decodeURIComponent(m[2] || ""); host = m[3]; port = m[4]; }
+  else if (/@/.test(t)) {
+    const at = t.lastIndexOf("@"), cred = t.slice(0, at), hp = t.slice(at + 1).split(":");
+    const i = cred.indexOf(":"); user = i < 0 ? cred : cred.slice(0, i); pass = i < 0 ? "" : cred.slice(i + 1);
+    [host, port] = hp;
+  } else {
+    const a = t.split(":");
+    if (a.length < 2) return null;
+    host = a[0]; port = a[1]; user = a[2] || ""; pass = a.slice(3).join(":");
+  }
+  host = String(host || "").toLowerCase(); port = +port;
+  if (!(ip4.test(host) || hostRe.test(host)) || !(port > 0 && port < 65536)) return null;
+  if (user.length > 255 || pass.length > 255) return null;
+  return { host, port, user, pass };
+}
+const idList = (v) => [...new Set((Array.isArray(v) ? v : []).map(Number).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 200);
+const landFor = (l, uid) => JSON.parse(l.user_ids || "[]").includes(uid);
+const relayFor = (r, uid) => !!r.all_users || JSON.parse(r.user_ids || "[]").includes(uid);
+// 中转入口：第三方填 "地址:端口"（域名或 IPv4）
+function parseEntry(str) {
+  const m = String(str || "").trim().replace(/^[a-z]+:\/\//i, "").match(/^([a-z0-9.-]{3,100}):(\d{1,5})$/i);
+  if (!m || +m[2] < 1 || +m[2] > 65535) return null;
+  return { host: m[1].toLowerCase(), port: +m[2] };
+}
+// 落地的直连端口或 IP 变了：让做中转的节点重新生成转发配置
+async function bumpVias(env, landingId) {
+  await env.DB.prepare("UPDATE servers SET version=version+1 WHERE id IN (SELECT via_id FROM relays WHERE server_id=? AND via_id IS NOT NULL)").bind(landingId).run();
+}
+async function hasThirdParty(env, landingId) {
+  return !!(await env.DB.prepare("SELECT id FROM relays WHERE server_id=? AND via_id IS NULL AND enabled=1 LIMIT 1").bind(landingId).first());
+}
+// 每个用户、每个落地派生一个独立 UUID：节点连的是同一个入站，xray 按这个 UUID 决定从哪个落地出去
+async function landUuid(u, l) {
+  const x = await sha256(`${u.uuid}|land|${l.id}|${l.salt}`);
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-4${x.slice(13, 16)}-${(8 | (parseInt(x[16], 16) & 3)).toString(16)}${x.slice(17, 20)}-${x.slice(20, 32)}`;
+}
+
+async function setting(env, k) {
+  const r = await env.DB.prepare("SELECT v FROM settings WHERE k=?").bind(k).first();
+  return r ? r.v : null;
+}
+async function event(env, serverId, msg, alert = false) {
+  await env.DB.prepare("INSERT INTO events (server_id, at, msg) VALUES (?,?,?)").bind(serverId, now(), msg).run();
+  if (alert) await notify(env, serverId, msg).catch(() => {});
+}
+
+// Telegram 告警：面板“设置”里填了机器人令牌和 chat id 才会发
+async function notify(env, serverId, msg) {
+  const token = await setting(env, "tg_token"), chat = await setting(env, "tg_chat");
+  if (!token || !chat) return { ok: false, error: "还没设置 Telegram" };
+  let name = "";
+  if (serverId) {
+    const s = await env.DB.prepare("SELECT name FROM servers WHERE id=?").bind(serverId).first();
+    if (s) name = `【${s.name}】`;
+  }
+  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chat, text: `NodePilot ${name}${msg}`, disable_web_page_preview: true }),
+  });
+  const d = await r.json().catch(() => ({}));
+  return d.ok ? { ok: true } : { ok: false, error: d.description || `HTTP ${r.status}` };
+}
+// 用面板里保存的 Cloudflare 令牌（只需 DNS 编辑权限），把橙色云域名的 A 记录改成新 IP
+async function updateDns(env, host, ip) {
+  const token = await setting(env, "cf_token");
+  if (!token) return { ok: false, error: "没有设置 Cloudflare 令牌" };
+  const H = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const api = (path, init = {}) => fetch("https://api.cloudflare.com/client/v4" + path, { ...init, headers: H }).then((r) => r.json());
+  const parts = host.split(".");
+  let zone = null;
+  for (let i = 0; i < parts.length - 1 && !zone; i++) {
+    const z = await api(`/zones?name=${parts.slice(i).join(".")}`);
+    if (z.result?.length) zone = z.result[0].id;
+  }
+  if (!zone) return { ok: false, error: `令牌没有 ${host} 所在域名的权限` };
+  const recs = await api(`/zones/${zone}/dns_records?type=A&name=${host}`);
+  const r = recs.result?.[0]
+    ? await api(`/zones/${zone}/dns_records/${recs.result[0].id}`, { method: "PATCH", body: JSON.stringify({ content: ip }) })
+    : await api(`/zones/${zone}/dns_records`, { method: "POST", body: JSON.stringify({ type: "A", name: host, content: ip, proxied: true, ttl: 1 }) });
+  return r.success ? { ok: true } : { ok: false, error: r.errors?.[0]?.message || "Cloudflare 接口出错" };
+}
+
+// agent 上报的公网 IP 变了（通常是你在服务商后台换了 IP）
+async function onIpChange(env, s, oldIp, newIp) {
+  const acts = new Set(JSON.parse(s.actions || "[]")); acts.add("check");
+  await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1, actions=? WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
+  let dns = "";
+  if (s.cf_host) {
+    const r = await updateDns(env, s.cf_host, newIp);
+    dns = r.ok ? `，Cloudflare 解析 ${s.cf_host} 已自动改成新 IP` : `。请到 Cloudflare 把 ${s.cf_host} 的 A 记录改成 ${newIp}（${r.error}）`;
+  }
+  await bumpVias(env, s.id);
+  // 这台做中转的：落地那边的检测地址也要更新
+  await env.DB.prepare("UPDATE servers SET version=version+1 WHERE id IN (SELECT server_id FROM relays WHERE via_id=?)").bind(s.id).run();
+  const tp = (await hasThirdParty(env, s.id)) ? `。第三方中转的转发目标需要改成 ${newIp}` : "";
+  await event(env, s.id, `IP 已变更：${oldIp} → ${newIp}，订阅已更新、直连已恢复，正在重新检测${dns}${tp}`, true);
+}
+
+async function setSetting(env, k, v) {
+  if (v == null) return env.DB.prepare("DELETE FROM settings WHERE k=?").bind(k).run();
+  return env.DB.prepare("INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, String(v)).run();
+}
+const today = () => new Date(now() + 8 * 3600 * 1000).toISOString().slice(0, 10);  // 北京时间的日期
+
+// 根据到期时间和流量限额，更新每个用户的暂停状态；有变化就让所有服务器重新拉配置
+async function refreshBlocked(env) {
+  const users = (await env.DB.prepare("SELECT id, name, up, down, quota, expire_at, blocked FROM users").all()).results;
+  let changed = false;
+  for (const u of users) {
+    const want = u.expire_at && u.expire_at < now() ? "expired" : u.quota && u.up + u.down >= u.quota ? "quota" : "";
+    if (want === u.blocked) continue;
+    changed = true;
+    await env.DB.prepare("UPDATE users SET blocked=? WHERE id=?").bind(want, u.id).run();
+    await event(env, null, want === "quota" ? `用户「${u.name}」流量用完，已暂停` : want === "expired" ? `用户「${u.name}」已到期，已暂停` : `用户「${u.name}」已恢复`, true);
+  }
+  if (changed) await bumpAll(env);
+}
+
+/* ---------------- 表结构 ---------------- */
+// 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
+const SCHEMA_V = "8";
+const ADD_COLS = [
+  ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
+  ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
+  ["users", "blocked TEXT NOT NULL DEFAULT ''"], ["users", "land_only INTEGER NOT NULL DEFAULT 0"],
+  ["users", "cf_ips TEXT NOT NULL DEFAULT ''"],
+  ["servers", "up INTEGER NOT NULL DEFAULT 0"], ["servers", "down INTEGER NOT NULL DEFAULT 0"],
+  ["servers", "alerts TEXT NOT NULL DEFAULT '{}'"], ["servers", "target_info TEXT NOT NULL DEFAULT '{}'"],
+  ["servers", "target_extra TEXT NOT NULL DEFAULT ''"],
+  ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"],
+];
+let schemaOk = false;
+async function ensureSchema(env) {
+  if (schemaOk) return;
+  const cur = await env.DB.prepare("SELECT v FROM settings WHERE k='schema'").first().catch(() => null);
+  if (cur?.v === SCHEMA_V) { schemaOk = true; return; }
+  const stmts = SCHEMA.replace(/--[^\n]*/g, "").split(";").map((x) => x.trim()).filter(Boolean);
+  await env.DB.batch(stmts.map((x) => env.DB.prepare(x)));
+  const cols = {};
+  for (const [t, def] of ADD_COLS) {
+    cols[t] ||= new Set((await env.DB.prepare(`PRAGMA table_info(${t})`).all()).results.map((c) => c.name));
+    if (!cols[t].has(def.split(" ")[0])) await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${def}`).run();
+  }
+  await setSetting(env, "schema", SCHEMA_V);
+  schemaOk = true;
+}
+
+/* ---------------- 登录 ---------------- */
+// 登录 cookie：过期时间.会话版本.签名。改密码 / “退出其他设备” 时会话版本 +1，旧 cookie 全部失效
+async function sessionKey(env) {
+  if (env.SESSION_SECRET) return env.SESSION_SECRET;
+  await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('session_secret',?) ON CONFLICT(k) DO NOTHING").bind(rand(32)).run();
+  return setting(env, "session_secret");
+}
+async function sessionVer(env) { return (await setting(env, "session_ver")) || "1"; }
+async function makeCookie(env) {
+  const exp = now() + SESSION_TTL, ver = await sessionVer(env);
+  const v = `${exp}.${ver}.${await hmac(await sessionKey(env), `s:${exp}:${ver}`)}`;
+  return `np_s=${v}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}`;
+}
+async function bumpSessions(env) {
+  await setSetting(env, "session_ver", String(+(await sessionVer(env)) + 1));
+  return makeCookie(env);   // 给当前这台设备发新 cookie，其他设备下次请求就要重新登录
+}
+async function sessionOk(req, env) {
+  const c = (req.headers.get("cookie") || "").match(/(?:^|;\s*)np_s=([^;]+)/);
+  if (!c) return false;
+  const [exp, ver, sig] = c[1].split(".");
+  if (!exp || !ver || !sig || +exp < now() || ver !== (await sessionVer(env))) return false;
+  return safeEq(await hmac(await sessionKey(env), `s:${exp}:${ver}`), sig);
+}
+
+/* ---- 两步验证（TOTP，兼容 Google Authenticator / 1Password / Authy 等） ---- */
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function b32encode(bytes) {
+  let bits = 0, val = 0, out = "";
+  for (const b of bytes) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function b32decode(s) {
+  const out = []; let bits = 0, val = 0;
+  for (const ch of s.replace(/=+$/, "").toUpperCase()) {
+    const i = B32.indexOf(ch); if (i < 0) continue;
+    val = (val << 5) | i; bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return new Uint8Array(out);
+}
+async function totpAt(secret, counter) {
+  const key = await crypto.subtle.importKey("raw", b32decode(secret), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const msg = new Uint8Array(8); let c = counter;
+  for (let i = 7; i >= 0; i--) { msg[i] = c & 255; c = Math.floor(c / 256); }
+  const h = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const o = h[19] & 15;
+  const n = ((h[o] & 127) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(n % 1e6).padStart(6, "0");
+}
+// 允许前后各 30 秒误差；同一个验证码只能用一次
+async function totpCheck(env, secret, code) {
+  code = String(code || "").replace(/\s/g, "");
+  if (!/^\d{6}$/.test(code)) return false;
+  const cur = Math.floor(now() / 30000), last = +((await setting(env, "totp_last")) || 0);
+  for (const d of [0, -1, 1]) {
+    if (cur + d > last && safeEq(await totpAt(secret, cur + d), code)) { await setSetting(env, "totp_last", cur + d); return true; }
+  }
+  return false;
+}
+
+async function login(req, env) {
+  const ip = req.headers.get("cf-connecting-ip") || "?";
+  const where = `${ip}（${req.cf?.country || "?"}${req.cf?.city ? " " + req.cf.city : ""}）`;
+  const since = now() - 15 * 60 * 1000;
+  const fails = await env.DB.prepare("SELECT COUNT(*) n FROM login_fails WHERE ip=? AND at>?").bind(ip, since).first();
+  if (fails.n >= 10) return bad("尝试次数太多，15 分钟后再试", 429);
+  const fail = async (msg, extra = {}) => {
+    await env.DB.prepare("INSERT INTO login_fails (ip, at) VALUES (?,?)").bind(ip, now()).run();
+    await env.DB.prepare("DELETE FROM login_fails WHERE at<?").bind(since).run();
+    if (fails.n + 1 === 10) await event(env, null, `面板登录连续失败 10 次，已暂时封禁：${where}`, true);
+    return json({ error: msg, ...extra }, 401);
+  };
+  const { password, code } = await req.json().catch(() => ({}));
+  const stored = await pwHash(env);
+  if (!password || !(await checkPw(String(password), stored))) return fail("密码不对");
+  const secret = await setting(env, "totp_secret");
+  if (secret) {
+    if (!code) return json({ error: "请输入两步验证码", need_code: true }, 401);
+    if (!(await totpCheck(env, secret, code))) return fail("验证码不对或已用过，等下一个验证码再试", { need_code: true });
+  }
+  await event(env, null, `面板登录：${where}`, true);
+  return json({ ok: true }, 200, { "set-cookie": await makeCookie(env) });
+}
+
+// 首次设置：还没有任何管理员密码时，第一个打开面板的人设密码
+async function pwHash(env) { return (await setting(env, "pw")) || env.ADMIN_PASSWORD_HASH || null; }
+async function setup(req, env) {
+  if (req.method === "GET") return json({ need: !(await pwHash(env)) });
+  if (await pwHash(env)) return bad("已经设置过密码", 403);
+  const { password } = await req.json().catch(() => ({}));
+  if (String(password || "").length < 10) return bad("密码至少 10 位");
+  const r = await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('pw',?) ON CONFLICT(k) DO NOTHING").bind(await makePwHash(String(password))).run();
+  if (!r.meta.changes) return bad("已经设置过密码", 403);
+  const ip = req.headers.get("cf-connecting-ip") || "?";
+  await event(env, null, `面板初始化：设置了管理员密码（${ip}）`);
+  return json({ ok: true }, 200, { "set-cookie": await makeCookie(env) });
+}
+
+/* ---------------- 面板 API ---------------- */
+async function state(env) {
+  const servers = (await env.DB.prepare("SELECT * FROM servers ORDER BY id").all()).results;
+  const routes = (await env.DB.prepare("SELECT * FROM routes ORDER BY id").all()).results;
+  const ips = (await env.DB.prepare("SELECT * FROM cf_ips ORDER BY rank").all()).results;
+  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,land_only FROM users ORDER BY id").all()).results;
+  const day = (await env.DB.prepare("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?").bind(today()).all()).results;
+  for (const u of users) {
+    u.today = day.filter((d) => d.user_id === u.id).reduce((a, d) => a + d.up + d.down, 0);
+  }
+  const events = (await env.DB.prepare("SELECT * FROM events ORDER BY id DESC LIMIT 40").all()).results;
+  const lands = (await env.DB.prepare("SELECT id,server_id,name,host,port,user,pass,enabled,info,user_ids FROM landings ORDER BY id").all()).results;
+  const rels = (await env.DB.prepare("SELECT * FROM relays ORDER BY id").all()).results;
+  for (const s of servers) {
+    delete s.token_hash;
+    s.landings = lands.filter((l) => l.server_id === s.id).map((l) => ({ ...l, info: JSON.parse(l.info || "{}"), user_ids: JSON.parse(l.user_ids || "[]") }));
+    s.routes = routes.filter((r) => r.server_id === s.id).map((r) => ({ ...r, params: JSON.parse(r.params) }));
+    s.relays = rels.filter((x) => x.server_id === s.id).map((x) => {
+      const v = x.via_id ? servers.find((y) => y.id === x.via_id) : null;
+      return { ...x, info: JSON.parse(x.info || "{}"), user_ids: JSON.parse(x.user_ids || "[]"), entry_host: v ? v.public_ip || "" : x.host, via_name: v ? v.name : "" };
+    });
+    s.relay_for = rels.filter((x) => x.via_id === s.id).map((x) => ({ id: x.id, name: x.name, port: x.port, to: servers.find((y) => y.id === x.server_id)?.name || "" }));
+    s.cf_ips = ips.filter((x) => x.server_id === s.id);
+    s.checks = (await env.DB.prepare("SELECT at,verdict,detail FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 10").bind(s.id).all())
+      .results.map((c) => ({ ...c, detail: JSON.parse(c.detail) }));
+    s.actions = JSON.parse(s.actions);
+    s.alerts = JSON.parse(s.alerts || "{}");
+    s.target_info = JSON.parse(s.target_info || "{}");
+    s.today = day.filter((d) => d.server_id === s.id).reduce((a, d) => a + d.up + d.down, 0);
+  }
+  const tg = { configured: !!(await setting(env, "tg_token")), chat: (await setting(env, "tg_chat")) || "" };
+  const cfToken = !!(await setting(env, "cf_token"));
+  const twofa = !!(await setting(env, "totp_secret"));
+  return { servers, users, events, tg, cfToken, twofa, now: now() };
+}
+
+async function admin(req, env, url) {
+  const p = url.pathname, m = req.method;
+  if (m !== "GET" && req.headers.get("x-np") !== "1") return bad("bad request");
+  const body = m === "GET" || m === "DELETE" ? {} : await req.json().catch(() => ({}));
+  let r;
+
+  if (p === "/api/state" && m === "GET") return json(await state(env));
+
+  if (p === "/api/servers" && m === "POST") {
+    const name = String(body.name || "").trim().slice(0, 40);
+    if (!name) return bad("请填写名称");
+    const token = rand(32);
+    const res = await env.DB.prepare("INSERT INTO servers (name, token_hash, cf_host, created_at) VALUES (?,?,?,?)")
+      .bind(name, await sha256(token), String(body.cf_host || "").trim().toLowerCase() || null, now()).run();
+    await event(env, res.meta.last_row_id, `添加节点「${name}」`);
+    return json({ id: res.meta.last_row_id, token });
+  }
+  if ((r = p.match(/^\/api\/servers\/(\d+)$/))) {
+    const id = +r[1];
+    if (m === "PATCH") {
+      const s = await env.DB.prepare("SELECT * FROM servers WHERE id=?").bind(id).first();
+      if (!s) return bad("没有这个节点", 404);
+      const name = body.name != null ? String(body.name).trim().slice(0, 40) || s.name : s.name;
+      const cf = body.cf_host != null ? String(body.cf_host).trim().toLowerCase() || null : s.cf_host;
+      const custom = body.custom_ips != null
+        ? [...new Set(String(body.custom_ips).match(/\d{1,3}(?:\.\d{1,3}){3}/g) || [])].filter((x) => ip4.test(x)).slice(0, 20).join(" ")
+        : s.custom_ips;
+      const extra = body.target_extra != null
+        ? [...new Set((String(body.target_extra).toLowerCase().match(/[a-z0-9-]+(\.[a-z0-9-]+)+/g) || []))].slice(0, 20).join(" ")
+        : s.target_extra;
+      await env.DB.prepare("UPDATE servers SET name=?, cf_host=?, custom_ips=?, target_extra=? WHERE id=?").bind(name, cf, custom, extra, id).run();
+      if (extra !== s.target_extra) await env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?")
+        .bind(JSON.stringify([...new Set([...JSON.parse(s.actions), "scan_targets"])]), id).run();
+      return json({ ok: true });
+    }
+    if (m === "DELETE") {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM routes WHERE server_id=?").bind(id),
+        env.DB.prepare("DELETE FROM checks WHERE server_id=?").bind(id),
+        env.DB.prepare("DELETE FROM cf_ips WHERE server_id=?").bind(id),
+        env.DB.prepare("DELETE FROM landings WHERE server_id=?").bind(id),
+        env.DB.prepare("UPDATE servers SET version=version+1 WHERE id IN (SELECT via_id FROM relays WHERE server_id=?) OR id IN (SELECT server_id FROM relays WHERE via_id=?)").bind(id, id),
+        env.DB.prepare("DELETE FROM relays WHERE server_id=? OR via_id=?").bind(id, id),
+        env.DB.prepare("DELETE FROM servers WHERE id=?").bind(id),
+      ]);
+      await event(env, null, `删除节点 #${id}`);
+      return json({ ok: true });
+    }
+  }
+  if ((r = p.match(/^\/api\/servers\/(\d+)\/action$/)) && m === "POST") {
+    const id = +r[1];
+    const s = await env.DB.prepare("SELECT * FROM servers WHERE id=?").bind(id).first();
+    if (!s) return bad("没有这个节点", 404);
+    const a = body.action;
+    if (a === "scan_targets" || a === "set_target") {
+      const acts = new Set(JSON.parse(s.actions));
+      if (a === "scan_targets") acts.add("scan_targets");
+      else {
+        const sni = String(body.sni || "").toLowerCase();
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(sni)) return bad("域名不对");
+        acts.add("target:" + sni);
+      }
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      return json({ ok: true });
+    }
+    if (a === "refresh_ip") {
+      const acts = new Set(JSON.parse(s.actions)); acts.add("refresh_ip"); acts.add("check");
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      return json({ ok: true });
+    }
+    if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays") {
+      const acts = new Set(JSON.parse(s.actions)); acts.add(a);
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      return json({ ok: true });
+    }
+    if (a === "rotate") { await rotateReality(env, s, "手动换端口", ["reality", "hy2"], false, true); return json({ ok: true }); }
+    if (a === "reset_token") {
+      const token = rand(32);
+      await env.DB.prepare("UPDATE servers SET token_hash=? WHERE id=?").bind(await sha256(token), id).run();
+      await event(env, id, "重置了 agent 令牌，旧令牌已失效");
+      return json({ token });
+    }
+    return bad("未知操作");
+  }
+
+  if ((r = p.match(/^\/api\/servers\/(\d+)\/landings$/)) && m === "POST") {
+    const s = await env.DB.prepare("SELECT id FROM servers WHERE id=?").bind(+r[1]).first();
+    if (!s) return bad("没有这个节点", 404);
+    const x = parseSocks(body.link);
+    if (!x) return bad("格式不对，支持 socks5://用户:密码@IP:端口 或 IP:端口:用户:密码");
+    const n = (await env.DB.prepare("SELECT COUNT(*) c FROM landings WHERE server_id=?").bind(s.id).first()).c;
+    if (n >= 20) return bad("最多 20 个出口代理");
+    const name = String(body.name || "").trim().slice(0, 30) || `出口代理${n + 1}`;
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO landings (server_id,name,host,port,user,pass,salt,created_at,user_ids) VALUES (?,?,?,?,?,?,?,?,?)")
+        .bind(s.id, name, x.host, x.port, x.user, x.pass, randHex(8), now(), JSON.stringify(idList(body.user_ids))),
+      env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_lands"]), s.id),
+    ]);
+    await event(env, s.id, `添加出口代理「${name}」${x.host}:${x.port}`);
+    return json({ ok: true });
+  }
+  if ((r = p.match(/^\/api\/landings\/(\d+)$/))) {
+    const l = await env.DB.prepare("SELECT * FROM landings WHERE id=?").bind(+r[1]).first();
+    if (!l) return bad("没有这个出口代理", 404);
+    const bump = (acts) => env.DB.prepare("UPDATE servers SET version=version+1" + (acts ? ", actions='[\"test_lands\"]'" : "") + " WHERE id=?").bind(l.server_id);
+    if (m === "DELETE") {
+      await env.DB.batch([env.DB.prepare("DELETE FROM landings WHERE id=?").bind(l.id), bump()]);
+      await event(env, l.server_id, `删除出口代理「${l.name}」`);
+      return json({ ok: true });
+    }
+    if (m === "PATCH") {
+      const name = body.name != null ? String(body.name).trim().slice(0, 30) || l.name : l.name;
+      const on = body.enabled == null ? l.enabled : body.enabled ? 1 : 0;
+      let x = { host: l.host, port: l.port, user: l.user, pass: l.pass };
+      if (body.link) { x = parseSocks(body.link); if (!x) return bad("格式不对，支持 socks5://用户:密码@IP:端口 或 IP:端口:用户:密码"); }
+      const changed = on !== l.enabled || x.host !== l.host || x.port !== l.port || x.user !== l.user || x.pass !== l.pass;
+      const uids = body.user_ids != null ? JSON.stringify(idList(body.user_ids)) : l.user_ids;
+      const st = [env.DB.prepare("UPDATE landings SET name=?,enabled=?,host=?,port=?,user=?,pass=?,info=?,user_ids=? WHERE id=?")
+        .bind(name, on, x.host, x.port, x.user, x.pass, changed ? "{}" : l.info, uids, l.id)];
+      if (changed) st.push(bump(true)); else if (uids !== l.user_ids) st.push(bump());
+      await env.DB.batch(st);
+      if (changed) await event(env, l.server_id, on !== l.enabled ? `${on ? "启用" : "停用"}出口代理「${name}」` : `修改出口代理「${name}」${x.host}:${x.port}`);
+      return json({ ok: true });
+    }
+  }
+
+  if ((r = p.match(/^\/api\/servers\/(\d+)\/relays$/)) && m === "POST") {
+    const s = await env.DB.prepare("SELECT id, name FROM servers WHERE id=?").bind(+r[1]).first();
+    if (!s) return bad("没有这个节点", 404);
+    const n = (await env.DB.prepare("SELECT COUNT(*) c FROM relays WHERE server_id=?").bind(s.id).first()).c;
+    if (n >= 20) return bad("最多 20 个中转入口");
+    let via = null, host = "", port = 0;
+    if (body.via_id) {
+      via = await env.DB.prepare("SELECT * FROM servers WHERE id=?").bind(+body.via_id).first();
+      if (!via || via.id === s.id) return bad("请选择另一个节点做中转");
+      const busy = new Set(JSON.parse(via.busy_ports || "[]"));
+      (await env.DB.prepare("SELECT port FROM routes WHERE server_id=?").bind(via.id).all()).results.forEach((x) => busy.add(x.port));
+      (await env.DB.prepare("SELECT port FROM relays WHERE via_id=?").bind(via.id).all()).results.forEach((x) => busy.add(x.port));
+      do { port = randInt(20000, 60000); } while (busy.has(port));
+    } else {
+      const x = parseEntry(body.entry);
+      if (!x) return bad("入口格式不对，填 地址:端口，例如 hk.example.com:30001");
+      host = x.host; port = x.port;
+    }
+    const name = String(body.name || "").trim().slice(0, 30) || (via ? `${via.name}中转` : `中转${n + 1}`);
+    const st = [env.DB.prepare("INSERT INTO relays (server_id,via_id,name,host,port,all_users,user_ids,created_at) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(s.id, via ? via.id : null, name, host, port, body.all_users === false ? 0 : 1, JSON.stringify(idList(body.user_ids)), now()),
+      env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_relays"]), s.id)];
+    if (via) st.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(via.id));
+    await env.DB.batch(st);
+    await event(env, s.id, via ? `添加中转入口「${name}」：经节点「${via.name}」端口 ${port}` : `添加中转入口「${name}」：${host}:${port}（第三方，直连端口已固定）`);
+    return json({ ok: true });
+  }
+  if ((r = p.match(/^\/api\/relays\/(\d+)$/))) {
+    const x = await env.DB.prepare("SELECT * FROM relays WHERE id=?").bind(+r[1]).first();
+    if (!x) return bad("没有这个中转入口", 404);
+    const bump = [env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_relays"]), x.server_id)];
+    if (x.via_id) bump.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(x.via_id));
+    if (m === "DELETE") {
+      await env.DB.batch([env.DB.prepare("DELETE FROM relays WHERE id=?").bind(x.id), ...bump]);
+      await event(env, x.server_id, `删除中转入口「${x.name}」`);
+      return json({ ok: true });
+    }
+    if (m === "PATCH") {
+      const name = body.name != null ? String(body.name).trim().slice(0, 30) || x.name : x.name;
+      const on = body.enabled == null ? x.enabled : body.enabled ? 1 : 0;
+      let host = x.host, port = x.port;
+      if (body.entry != null && !x.via_id) { const e = parseEntry(body.entry); if (!e) return bad("入口格式不对，填 地址:端口"); host = e.host; port = e.port; }
+      const all = body.all_users == null ? x.all_users : body.all_users ? 1 : 0;
+      const uids = body.user_ids != null ? JSON.stringify(idList(body.user_ids)) : x.user_ids;
+      const changed = on !== x.enabled || host !== x.host || port !== x.port;
+      await env.DB.batch([env.DB.prepare("UPDATE relays SET name=?,enabled=?,host=?,port=?,all_users=?,user_ids=?,info=? WHERE id=?")
+        .bind(name, on, host, port, all, uids, changed ? "{}" : x.info, x.id), ...(changed ? bump : [])]);
+      if (changed) await event(env, x.server_id, on !== x.enabled ? `${on ? "启用" : "停用"}中转入口「${name}」` : `修改中转入口「${name}」：${host}:${port}`);
+      return json({ ok: true });
+    }
+  }
+
+  if ((r = p.match(/^\/api\/routes\/(\d+)$/)) && m === "PATCH") {
+    const rt = await env.DB.prepare("SELECT * FROM routes WHERE id=?").bind(+r[1]).first();
+    if (!rt) return bad("没有这条线路", 404);
+    if (rt.kind === "socks" && (body.allow != null || body.reset_pass)) {
+      const p = JSON.parse(rt.params);
+      if (body.allow != null) {
+        const list = [...new Set(String(body.allow).match(/\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?/g) || [])]
+          .filter((x) => ip4.test(x.split("/")[0]) && (!x.includes("/") || +x.split("/")[1] <= 32)).slice(0, 20);
+        p.allow = list;
+      }
+      if (body.reset_pass) p.pass = rand(18);
+      await env.DB.batch([
+        env.DB.prepare("UPDATE routes SET params=? WHERE id=?").bind(JSON.stringify(p), rt.id),
+        env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
+      ]);
+      await event(env, rt.server_id, body.reset_pass ? "SOCKS5 入站已重置密码（中转机需要改成新密码）" : `SOCKS5 入站白名单：${p.allow.join("、") || "（空，只靠密码）"}`);
+    }
+    const on = body.enabled == null ? rt.enabled : body.enabled ? 1 : 0;
+    if (on !== rt.enabled) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE routes SET enabled=? WHERE id=?").bind(on, rt.id),
+        env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
+      ]);
+      const label = { reality: "VLESS Reality", hy2: "Hysteria2", cf: "VLESS XHTTP", cfws: "VLESS WebSocket", socks: "SOCKS5 入站" }[rt.kind] || rt.kind;
+      if (rt.kind === "reality") await bumpVias(env, rt.server_id);
+      await event(env, rt.server_id, `${on ? "打开" : "关闭"}了 ${label} 线路`);
+    }
+    return json({ ok: true });
+  }
+
+  if (p === "/api/users" && m === "POST") {
+    const name = String(body.name || "").trim().slice(0, 40);
+    if (!name) return bad("请填写名称");
+    await env.DB.prepare("INSERT INTO users (name, uuid, sub_token, created_at) VALUES (?,?,?,?)")
+      .bind(name, crypto.randomUUID(), rand(24), now()).run();
+    await bumpAll(env);
+    return json({ ok: true });
+  }
+  if ((r = p.match(/^\/api\/users\/(\d+)$/))) {
+    const id = +r[1];
+    if (m === "PATCH") {
+      if (body.enabled != null) await env.DB.prepare("UPDATE users SET enabled=? WHERE id=?").bind(body.enabled ? 1 : 0, id).run();
+      if (body.name) await env.DB.prepare("UPDATE users SET name=? WHERE id=?").bind(String(body.name).slice(0, 40), id).run();
+      if (body.quota_gb != null) {
+        const gb = Math.max(0, +body.quota_gb || 0);
+        await env.DB.prepare("UPDATE users SET quota=? WHERE id=?").bind(Math.round(gb * 1024 ** 3), id).run();
+      }
+      if (body.expire_at != null) await env.DB.prepare("UPDATE users SET expire_at=? WHERE id=?").bind(Math.max(0, +body.expire_at || 0), id).run();
+      if (body.reset_traffic) await env.DB.prepare("UPDATE users SET up=0, down=0 WHERE id=?").bind(id).run();
+      if (body.land_only != null) await env.DB.prepare("UPDATE users SET land_only=? WHERE id=?").bind(body.land_only ? 1 : 0, id).run();
+      if (Array.isArray(body.lands)) {          // 这个用户能用哪些落地：改各落地的 user_ids
+        const want = new Set(idList(body.lands));
+        for (const l of (await env.DB.prepare("SELECT id, user_ids FROM landings").all()).results) {
+          const ids = new Set(JSON.parse(l.user_ids || "[]"));
+          const had = ids.has(id);
+          if (want.has(l.id) === had) continue;
+          want.has(l.id) ? ids.add(id) : ids.delete(id);
+          await env.DB.prepare("UPDATE landings SET user_ids=? WHERE id=?").bind(JSON.stringify([...ids]), l.id).run();
+        }
+      }
+      if (Array.isArray(body.relays)) {         // 指定用户的中转入口
+        const want = new Set(idList(body.relays));
+        for (const x of (await env.DB.prepare("SELECT id, user_ids FROM relays WHERE all_users=0").all()).results) {
+          const ids = new Set(JSON.parse(x.user_ids || "[]"));
+          if (want.has(x.id) === ids.has(id)) continue;
+          want.has(x.id) ? ids.add(id) : ids.delete(id);
+          await env.DB.prepare("UPDATE relays SET user_ids=? WHERE id=?").bind(JSON.stringify([...ids]), x.id).run();
+        }
+      }
+      await bumpAll(env);
+      await refreshBlocked(env);
+      return json({ ok: true });
+    }
+    if (m === "DELETE") {
+      await env.DB.prepare("DELETE FROM users WHERE id=?").bind(id).run();
+      await bumpAll(env);
+      return json({ ok: true });
+    }
+  }
+  if ((r = p.match(/^\/api\/users\/(\d+)\/reset$/)) && m === "POST") {
+    // 换订阅地址和 UUID：旧链接、旧节点全部失效
+    await env.DB.prepare("UPDATE users SET uuid=?, sub_token=? WHERE id=?").bind(crypto.randomUUID(), rand(24), +r[1]).run();
+    await bumpAll(env);
+    return json({ ok: true });
+  }
+
+  if (p === "/api/settings/telegram" && m === "POST") {
+    if (body.clear) { await setSetting(env, "tg_token", null); await setSetting(env, "tg_chat", null); return json({ ok: true }); }
+    const token = String(body.token || "").trim();
+    if (token && !/^\d+:[\w-]{30,}$/.test(token)) return bad("机器人令牌格式不对");
+    if (token) await setSetting(env, "tg_token", token);
+    if (body.chat != null) await setSetting(env, "tg_chat", String(body.chat).trim() || null);
+    return json({ ok: true });
+  }
+  if (p === "/api/settings/telegram/detect" && m === "POST") {
+    const token = await setting(env, "tg_token");
+    if (!token) return bad("先保存机器人令牌");
+    const d = await fetch(`https://api.telegram.org/bot${token}/getUpdates`).then((r) => r.json()).catch(() => ({}));
+    if (!d.ok) return bad("令牌无效：" + (d.description || "连不上 Telegram"));
+    const msgs = (d.result || []).map((u) => u.message || u.channel_post || u.my_chat_member).filter(Boolean);
+    const last = msgs[msgs.length - 1];
+    if (!last) return bad("没找到消息：先在 Telegram 里给机器人发一句话，再点检测");
+    await setSetting(env, "tg_chat", last.chat.id);
+    return json({ chat: String(last.chat.id) });
+  }
+  if (p === "/api/settings/cloudflare" && m === "POST") {
+    if (body.clear) { await setSetting(env, "cf_token", null); return json({ ok: true }); }
+    const token = String(body.token || "").trim();
+    if (!token) return bad("请填写令牌");
+    const v = await fetch("https://api.cloudflare.com/client/v4/user/tokens/verify", { headers: { authorization: `Bearer ${token}` } }).then((r) => r.json()).catch(() => ({}));
+    if (!v.success) return bad("令牌无效：" + (v.errors?.[0]?.message || "验证失败"));
+    await setSetting(env, "cf_token", token);
+    return json({ ok: true });
+  }
+  if (p === "/api/settings/telegram/test" && m === "POST") {
+    const r = await notify(env, null, "测试消息：告警通道正常");
+    return r.ok ? json({ ok: true }) : bad(r.error);
+  }
+
+  if (p === "/api/password" && m === "POST") {
+    const stored = await pwHash(env);
+    if (!(await checkPw(String(body.old || ""), stored))) return bad("原密码不对");
+    if (String(body.new || "").length < 10) return bad("新密码至少 10 位");
+    await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('pw',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+      .bind(await makePwHash(String(body.new))).run();
+    await event(env, null, "面板密码已修改，其他设备的登录已失效", true);
+    return json({ ok: true }, 200, { "set-cookie": await bumpSessions(env) });
+  }
+  if (p === "/api/sessions/revoke" && m === "POST") {
+    await event(env, null, "已退出其他所有设备的登录", true);
+    return json({ ok: true }, 200, { "set-cookie": await bumpSessions(env) });
+  }
+  if (p === "/api/2fa/setup" && m === "POST") {
+    if (await setting(env, "totp_secret")) return bad("两步验证已经开启");
+    const secret = b32encode(crypto.getRandomValues(new Uint8Array(20)));
+    await setSetting(env, "totp_pending", secret);
+    return json({ secret, uri: `otpauth://totp/NodePilot:${new URL(req.url).hostname}?secret=${secret}&issuer=NodePilot&digits=6&period=30` });
+  }
+  if (p === "/api/2fa/enable" && m === "POST") {
+    const pending = await setting(env, "totp_pending");
+    if (!pending) return bad("请先点“开启”");
+    if (!(await totpCheck(env, pending, body.code))) return bad("验证码不对，确认手机时间准确后再试");
+    await setSetting(env, "totp_secret", pending); await setSetting(env, "totp_pending", null);
+    await event(env, null, "已开启两步验证", true);
+    return json({ ok: true });
+  }
+  if (p === "/api/2fa/disable" && m === "POST") {
+    const stored = await pwHash(env);
+    const secret = await setting(env, "totp_secret");
+    if (!secret) return bad("两步验证没有开启");
+    if (!(await checkPw(String(body.password || ""), stored))) return bad("密码不对");
+    if (!(await totpCheck(env, secret, body.code))) return bad("验证码不对或已用过，等下一个验证码再试");
+    await setSetting(env, "totp_secret", null);
+    await event(env, null, "已关闭两步验证", true);
+    return json({ ok: true });
+  }
+  return bad("not found", 404);
+}
+
+async function bumpAll(env) {
+  await env.DB.prepare("UPDATE servers SET version=version+1").run();
+}
+
+async function rotateReality(env, s, why, kinds = ["reality"], alert = false, force = false) {
+  const busy = new Set(JSON.parse(s.busy_ports || "[]"));
+  const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=?").bind(s.id).all()).results;
+  routes.forEach((r) => busy.add(r.port));
+  // 有第三方中转时直连端口固定：商家后台的转发目标改不了，自动换端口会让中转断掉
+  if (!force && kinds.includes("reality") && (await hasThirdParty(env, s.id))) {
+    kinds = kinds.filter((k) => k !== "reality");
+    await event(env, s.id, `${why}：有第三方中转在用，直连端口保持不变（中转不受影响）`, alert);
+  }
+  const st = [], msg = [];
+  for (const r of routes.filter((x) => kinds.includes(x.kind))) {
+    let port;
+    do { port = randInt(20000, 60000); } while (busy.has(port));
+    busy.add(port);
+    st.push(env.DB.prepare("UPDATE routes SET port=? WHERE id=?").bind(port, r.id));
+    msg.push(`${r.kind === "hy2" ? "Hy2" : "直连"}端口 ${r.port} → ${port}`);
+  }
+  if (!st.length) return;
+  st.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(s.id));
+  await env.DB.batch(st);
+  await bumpVias(env, s.id);
+  const tp = kinds.includes("reality") && (await hasThirdParty(env, s.id)) ? "。第三方中转的转发目标需要改成新端口" : "";
+  await event(env, s.id, `${why}：${msg.join("，")}${tp}`, alert || !!tp);
+}
+
+/* ---------------- agent API ---------------- */
+async function agentAuth(req, env) {
+  const t = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  if (t.length < 20) return null;
+  return env.DB.prepare("SELECT * FROM servers WHERE token_hash=?").bind(await sha256(t)).first();
+}
+
+async function ensureRoutes(env, s, busy) {
+  const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=?").bind(s.id).all()).results;
+  routes.forEach((r) => busy.add(r.port));
+  const add = [];
+  if (!routes.some((r) => r.kind === "reality")) {
+    let port; do { port = randInt(20000, 60000); } while (busy.has(port));
+    busy.add(port);
+    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params) VALUES (?,?,?,?)").bind(s.id, "reality", port, JSON.stringify({ sid: randHex(8) })));
+  }
+  if (!routes.some((r) => r.kind === "cf")) {
+    const port = CF_PORTS.find((p) => !busy.has(p));
+    if (port) { busy.add(port); add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params) VALUES (?,?,?,?)").bind(s.id, "cf", port, JSON.stringify({ path: "/" + randHex(8) }))); }
+  }
+  if (!routes.some((r) => r.kind === "cfws")) {
+    const port = CF_PORTS.find((p) => !busy.has(p));
+    if (port) { busy.add(port); add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params) VALUES (?,?,?,?)").bind(s.id, "cfws", port, JSON.stringify({ path: "/" + randHex(8) }))); }
+  }
+  if (!routes.some((r) => r.kind === "hy2")) {
+    let port; do { port = randInt(20000, 60000); } while (busy.has(port));
+    busy.add(port);
+    // Hy2（UDP/QUIC）比 Reality 更容易被识别，默认关闭，需要时在面板里打开
+    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)").bind(s.id, "hy2", port, JSON.stringify({ sni: "www.bing.com" })));
+  }
+  if (!routes.some((r) => r.kind === "socks")) {
+    // SOCKS5 落地：给中转机用（明文协议，不进订阅）。默认关闭；allow 为空时只靠密码，填了就只放行这些来源 IP
+    let port; do { port = randInt(20000, 60000); } while (busy.has(port));
+    busy.add(port);
+    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)")
+      .bind(s.id, "socks", port, JSON.stringify({ user: "np" + randHex(4), pass: rand(18), allow: [] })));
+  }
+  if (add.length) {
+    add.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(s.id));
+    await env.DB.batch(add);
+    await event(env, s.id, "自动创建线路");
+  }
+}
+
+async function agentHello(req, env, s) {
+  const b = await req.json().catch(() => ({}));
+  const busy = new Set((Array.isArray(b.busy_ports) ? b.busy_ports : []).map(Number).filter(Number.isFinite));
+  const pub = ip4.test(b.public_ip || "") ? b.public_ip : s.public_ip;
+  const ipChanged = s.public_ip && pub && pub !== s.public_ip;
+  await env.DB.prepare(`UPDATE servers SET last_seen=?, public_ip=?, agent_version=?, xray_version=?, xray_running=?,
+    applied_version=?, last_error=?, busy_ports=?, status=CASE WHEN status='new' THEN 'ok' ELSE status END WHERE id=?`)
+    .bind(now(), pub, String(b.agent_version || ""), String(b.xray_version || ""), b.xray_running ? 1 : 0,
+      +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), s.id).run();
+  if (b.targets && typeof b.targets === "object") {
+    const t = JSON.stringify(b.targets);
+    if (t.length < 8000) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
+  }
+  await ensureRoutes(env, s, busy);
+  if (ipChanged) await onIpChange(env, s, s.public_ip, pub);
+
+  // agent 生成的 Reality 公钥、选定的伪装站点
+  if (b.keys && typeof b.keys === "object") {
+    for (const [rid, k] of Object.entries(b.keys)) {
+      const r = await env.DB.prepare("SELECT * FROM routes WHERE id=? AND server_id=?").bind(+rid, s.id).first();
+      if (!r) continue;
+      const p = JSON.parse(r.params);
+      if (r.kind === "reality" && (p.pbk !== k.pbk || p.sni !== k.sni)) {
+        if (p.sni && k.sni && p.sni !== k.sni && p.pbk === k.pbk) {
+          const sw = b.targets?.last_switch;
+          const why = sw && sw.to === k.sni ? `（${String(sw.why).slice(0, 100)}）` : "";
+          await event(env, s.id, `Reality 目标站已更换：${p.sni} → ${k.sni}${why}，客户端更新订阅后生效`, true);
+        }
+        p.pbk = String(k.pbk || "").slice(0, 64); p.sni = String(k.sni || "").slice(0, 100);
+        await env.DB.prepare("UPDATE routes SET params=? WHERE id=?").bind(JSON.stringify(p), r.id).run();
+      } else if (r.kind === "hy2" && k.pin && p.pin !== k.pin) {
+        p.pin = String(k.pin).slice(0, 100);
+        await env.DB.prepare("UPDATE routes SET params=? WHERE id=?").bind(JSON.stringify(p), r.id).run();
+      }
+    }
+  }
+
+  // 落地检测结果：通 → 不通、不通 → 通 时发告警
+  if (b.lands && typeof b.lands === "object") {
+    const ls = (await env.DB.prepare("SELECT id,name,info FROM landings WHERE server_id=?").bind(s.id).all()).results;
+    for (const l of ls) {
+      const x = b.lands[l.id];
+      if (!x || typeof x !== "object") continue;
+      const old = JSON.parse(l.info || "{}");
+      const info = { ok: !!x.ok, ip: ip4.test(x.ip || "") ? x.ip : "", ms: Math.round(+x.ms || 0), err: String(x.err || "").slice(0, 120), at: +x.at || now() };
+      if (info.at === old.at) continue;
+      await env.DB.prepare("UPDATE landings SET info=? WHERE id=?").bind(JSON.stringify(info), l.id).run();
+      if (old.ok === true && !info.ok) await event(env, s.id, `出口代理「${l.name}」不通：${info.err || "连接失败"}`, true);
+      else if (old.ok === false && info.ok) await event(env, s.id, `出口代理「${l.name}」已恢复，出口 ${info.ip}`, true);
+    }
+  }
+
+  // 中转入口检测结果（落地 agent 经入口做 TLS 握手）
+  if (b.relays && typeof b.relays === "object") {
+    const rs = (await env.DB.prepare("SELECT id,name,info FROM relays WHERE server_id=?").bind(s.id).all()).results;
+    for (const x of rs) {
+      const y = b.relays[x.id];
+      if (!y || typeof y !== "object") continue;
+      const old = JSON.parse(x.info || "{}");
+      const info = { ok: !!y.ok, ms: Math.round(+y.ms || 0), err: String(y.err || "").slice(0, 120), at: +y.at || now() };
+      if (info.at === old.at) continue;
+      await env.DB.prepare("UPDATE relays SET info=? WHERE id=?").bind(JSON.stringify(info), x.id).run();
+      if (old.ok === true && !info.ok) await event(env, s.id, `中转入口「${x.name}」不通：${info.err || "连接失败"}`, true);
+      else if (old.ok === false && info.ok) await event(env, s.id, `中转入口「${x.name}」已恢复`, true);
+    }
+  }
+
+  // 告警：重新上线、xray 挂了 / 恢复
+  const alerts = JSON.parse(s.alerts || "{}");
+  let changed = false;
+  if (alerts.offline) { delete alerts.offline; changed = true; await event(env, s.id, "节点重新上线", true); }
+  if ((+b.applied_version || 0) > 0 && !b.xray_running && !alerts.xray) {
+    alerts.xray = 1; changed = true; await event(env, s.id, "Xray 没在运行" + (b.error ? `：${String(b.error).slice(0, 200)}` : ""), true);
+  } else if (b.xray_running && alerts.xray) { delete alerts.xray; changed = true; await event(env, s.id, "Xray 已恢复运行", true); }
+  if (changed) await env.DB.prepare("UPDATE servers SET alerts=? WHERE id=?").bind(JSON.stringify(alerts), s.id).run();
+
+  const cur = await env.DB.prepare("SELECT version, actions FROM servers WHERE id=?").bind(s.id).first();
+  const out = { version: cur.version, actions: JSON.parse(cur.actions) };
+  if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
+  if ((+b.applied_version || 0) !== cur.version || b.want_config) {
+    const routes = (await env.DB.prepare("SELECT id, kind, port, params FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
+    const all = (await env.DB.prepare("SELECT id, name, uuid, land_only FROM users WHERE enabled=1 AND blocked=''").all()).results;
+    const users = all.filter((u) => !u.land_only).map(({ land_only, ...u }) => u);   // 只给落地的用户：原 UUID 不放行
+    const srv = await env.DB.prepare("SELECT cf_host, target_extra FROM servers WHERE id=?").bind(s.id).first();
+    const lands = (await env.DB.prepare("SELECT id, host, port, user, pass, salt, user_ids FROM landings WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
+    for (const l of lands) for (const u of all.filter((x) => landFor(l, x.id))) users.push({ id: u.id, name: u.name, uuid: await landUuid(u, l), lid: l.id });
+    // 本节点给别的节点做中转：端口转发到落地的直连 Reality 端口
+    const relays_in = (await env.DB.prepare(`SELECT r.id, r.port, s.public_ip AS dest, rt.port AS dport FROM relays r
+      JOIN servers s ON s.id=r.server_id JOIN routes rt ON rt.server_id=r.server_id AND rt.kind='reality' AND rt.enabled=1
+      WHERE r.via_id=? AND r.enabled=1 AND s.public_ip IS NOT NULL`).bind(s.id).all()).results;
+    // 本节点是落地：经各中转入口做 TLS 握手，检查整条链路
+    const relay_checks = (await env.DB.prepare(`SELECT r.id, CASE WHEN r.via_id IS NULL THEN r.host ELSE v.public_ip END AS host, r.port FROM relays r
+      LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1`).bind(s.id).all()).results.filter((x) => x.host);
+    out.config = { version: cur.version, cf_host: srv.cf_host, target_extra: srv.target_extra.split(/\s+/).filter(Boolean), routes: routes.map((r) => ({ ...r, params: JSON.parse(r.params) })), users,
+      lands: lands.map(({ salt, user_ids, ...l }) => l), relays_in, relay_checks };
+  }
+  return json(out);
+}
+
+function portVerdict(x) {
+  if (!x.in_tot || x.in_ok * 2 < x.in_tot) return "closed";
+  if (x.cn_tot && x.cn_ok * 5 <= x.cn_tot) return "blocked";
+  if (x.cn_tot && x.cn_ok * 2 < x.cn_tot) return "partial";
+  return "ok";
+}
+
+async function agentCheck(req, env, s) {
+  const b = await req.json().catch(() => ({}));
+  const res = (Array.isArray(b.results) ? b.results : []).slice(0, 10).map((x) => ({
+    port: +x.port, cn_ok: +x.cn_ok || 0, cn_tot: +x.cn_tot || 0, in_ok: +x.in_ok || 0, in_tot: +x.in_tot || 0,
+  }));
+  res.forEach((x) => (x.verdict = portVerdict(x)));
+  const reality = await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND kind='reality'").bind(s.id).first();
+  const ssh = res.find((x) => x.port === 22);
+  const rr = reality && res.find((x) => x.port === reality.port);
+  const ctrlBad = !b.ctrl_tot || b.ctrl_ok * 2 < b.ctrl_tot;
+
+  let verdict = "unknown";
+  if (!ctrlBad && rr && ssh) {
+    if (rr.verdict === "blocked" && ssh.verdict === "blocked") verdict = "ip_blocked";
+    else if (rr.verdict === "blocked") verdict = "port_blocked";
+    else if (rr.verdict === "ok" || rr.verdict === "partial") verdict = ssh.verdict === "blocked" ? "ip_blocked" : "ok";
+  }
+  await env.DB.prepare("INSERT INTO checks (server_id, at, verdict, detail) VALUES (?,?,?,?)").bind(s.id, now(), verdict, JSON.stringify(res)).run();
+  await env.DB.prepare("DELETE FROM checks WHERE server_id=? AND id NOT IN (SELECT id FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 200)").bind(s.id, s.id).run();
+
+  const prev = s.status;
+  if (verdict === "port_blocked") {
+    await rotateReality(env, s, "检测到直连端口被封，自动换端口", ["reality"], true);
+    await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
+  } else if (verdict === "ip_blocked") {
+    if (prev !== "ip_blocked") {
+      await env.DB.prepare("UPDATE servers SET status='ip_blocked', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
+      await event(env, s.id, "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
+    } else await env.DB.prepare("UPDATE servers SET ok_streak=0 WHERE id=?").bind(s.id).run();
+  } else if (verdict === "ok") {
+    if (prev === "ip_blocked") {
+      const streak = s.ok_streak + 1;
+      if (streak >= 2) {
+        await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
+        await event(env, s.id, "IP 已恢复（连续 2 次检测正常），订阅恢复直连线路", true);
+      } else await env.DB.prepare("UPDATE servers SET ok_streak=? WHERE id=?").bind(streak, s.id).run();
+    } else if (prev !== "ok") await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
+  } else if (rr && rr.verdict === "closed") {
+    await event(env, s.id, `直连端口 ${rr.port} 海外也连不上：Xray 没在运行或被防火墙拦截`, true);
+  }
+  return json({ verdict });
+}
+
+async function agentTraffic(req, env, s) {
+  const b = await req.json().catch(() => ({}));
+  const all = (Array.isArray(b.items) ? b.items : []).slice(0, 500)
+    .map((x) => ({ uid: +x.uid, up: Math.max(0, Math.floor(+x.up || 0)), down: Math.max(0, Math.floor(+x.down || 0)) }))
+    .filter((x) => x.uid >= 0 && (x.up || x.down));
+  const items = all.filter((x) => x.uid > 0);
+  const extra = all.filter((x) => x.uid === 0);   // uid 0 = 不属于任何用户的流量（SOCKS5 落地），只算进服务器
+  if (!all.length) return json({ ok: true });
+  const day = today(), st = [];
+  let su = 0, sd = 0;
+  for (const x of extra) {
+    su += x.up; sd += x.down;
+    st.push(env.DB.prepare(`INSERT INTO traffic_daily (day, server_id, user_id, up, down) VALUES (?,?,0,?,?)
+      ON CONFLICT(day, server_id, user_id) DO UPDATE SET up=up+excluded.up, down=down+excluded.down`).bind(day, s.id, x.up, x.down));
+  }
+  for (const x of items) {
+    su += x.up; sd += x.down;
+    st.push(env.DB.prepare("UPDATE users SET up=up+?, down=down+? WHERE id=?").bind(x.up, x.down, x.uid));
+    st.push(env.DB.prepare(`INSERT INTO traffic_daily (day, server_id, user_id, up, down) VALUES (?,?,?,?,?)
+      ON CONFLICT(day, server_id, user_id) DO UPDATE SET up=up+excluded.up, down=down+excluded.down`).bind(day, s.id, x.uid, x.up, x.down));
+  }
+  st.push(env.DB.prepare("UPDATE servers SET up=up+?, down=down+? WHERE id=?").bind(su, sd, s.id));
+  await env.DB.batch(st);
+  await refreshBlocked(env);
+  return json({ ok: true });
+}
+
+async function cron(env) {
+  const servers = (await env.DB.prepare("SELECT id, last_seen, alerts FROM servers WHERE status!='new'").all()).results;
+  for (const s of servers) {
+    const a = JSON.parse(s.alerts || "{}");
+    if (s.last_seen && now() - s.last_seen > 3 * 60 * 1000 && !a.offline) {
+      a.offline = 1;
+      await env.DB.prepare("UPDATE servers SET alerts=? WHERE id=?").bind(JSON.stringify(a), s.id).run();
+      await event(env, s.id, `节点离线（最后心跳 ${Math.round((now() - s.last_seen) / 60000)} 分钟前）`, true);
+    }
+  }
+  await refreshBlocked(env);
+  const old = new Date(now() - 120 * 86400 * 1000).toISOString().slice(0, 10);
+  await env.DB.prepare("DELETE FROM traffic_daily WHERE day<?").bind(old).run();
+  await env.DB.prepare("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)").run();
+}
+
+async function agentCfIps(req, env, s) {
+  const b = await req.json().catch(() => ({}));
+  const list = (Array.isArray(b.list) ? b.list : []).filter((x) => inCf(x.ip) && Number.isFinite(+x.ms)).slice(0, 10);
+  if (!list.length) return bad("empty");
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM cf_ips WHERE server_id=?").bind(s.id),
+    ...list.map((x, i) => env.DB.prepare("INSERT INTO cf_ips (server_id, ip, ms, rank, at) VALUES (?,?,?,?,?)").bind(s.id, x.ip, Math.round(+x.ms), i + 1, t)),
+  ]);
+  return json({ ok: true });
+}
+
+/* ---------------- 订阅 ---------------- */
+// 先算出节点清单（结构化），再按客户端输出 v2rayN 链接 / Clash(mihomo) YAML / sing-box JSON
+async function nodeList(env, u) {
+  const servers = (await env.DB.prepare("SELECT * FROM servers WHERE status!='new' ORDER BY id").all()).results;
+  const head = [], tail = [];
+  for (const s of servers) {
+    const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
+    const by = (k) => routes.find((r) => r.kind === k);
+    const re = by("reality"), hy = by("hy2"), cf = by("cf"), ws = by("cfws");
+    const direct = [], viaCf = [];
+    if (re && s.public_ip) {
+      const p = JSON.parse(re.params);
+      if (p.pbk && p.sni) direct.push({ t: "reality", name: `${s.name}-直连`, server: s.public_ip, port: re.port, uuid: u.uuid, sni: p.sni, pbk: p.pbk, sid: p.sid });
+    }
+    if (hy && s.public_ip) {
+      const p = JSON.parse(hy.params);
+      if (p.pin) direct.push({ t: "hy2", name: `${s.name}-Hy2`, server: s.public_ip, port: hy.port, uuid: u.uuid, sni: p.sni, pin: p.pin });
+    }
+    const blocked = s.status === "ip_blocked";
+    if (s.cf_host && (cf || ws)) {
+      // 优先级：服务器手填的 > agent 用国内探针测出的
+      let ips = s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean) : [];
+      if (!ips.length) ips = (await env.DB.prepare("SELECT ip FROM cf_ips WHERE server_id=? ORDER BY rank LIMIT 5").bind(s.id).all()).results.map((x) => x.ip);
+      const addrs = [...ips.slice(0, 5).map((ip, i) => [ip, `${s.name}-CF优选${i + 1}`]), [s.cf_host, `${s.name}-CF`]];
+      for (const [addr, name] of addrs) {
+        if (cf) viaCf.push({ t: "xhttp", name, server: addr, port: cf.port, uuid: u.uuid, host: s.cf_host, path: JSON.parse(cf.params).path });
+        if (ws) viaCf.push({ t: "ws", name, server: addr, port: ws.port, uuid: u.uuid, host: s.cf_host, path: JSON.parse(ws.params).path });
+      }
+    }
+    // 落地节点：每个落地一个节点（名字就是落地名）。平时走直连 Reality 入口，IP 被墙时改走最快的 CF 入口；
+    // 用派生 UUID，xray 按 UUID 把流量转到对应落地
+    // 中转入口：和直连同一套 Reality 参数，只是地址换成中转入口；IP 受限时中转照样能用
+    const rels = (await env.DB.prepare("SELECT r.*, v.public_ip AS vip FROM relays r LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 ORDER BY r.id").bind(s.id).all()).results.filter((r) => relayFor(r, u.id));
+    const rn = direct.find((n) => n.t === "reality");
+    const viaRelay = [];
+    if (rn) for (const r of rels) { const host = r.via_id ? r.vip : r.host; if (host && r.port) viaRelay.push({ ...rn, name: `${s.name}-${r.name}`, server: host, port: r.port }); }
+    const lands = (await env.DB.prepare("SELECT * FROM landings WHERE server_id=? AND enabled=1 ORDER BY id").bind(s.id).all()).results.filter((l) => landFor(l, u.id));
+    const viaLand = [];
+    const entry = blocked ? (viaRelay.length ? [viaRelay[0]] : viaCf.filter((n) => n.server === viaCf[0]?.server)) : direct.filter((n) => n.t === "reality");
+    for (const l of lands) {
+      const id = await landUuid(u, l);
+      for (const n of entry) viaLand.push({ ...n, uuid: id, land: l.name, name: l.name });
+    }
+    if (u.land_only) head.push(...viaLand);                    // 只给落地节点
+    else if (blocked) head.push(...viaRelay, ...viaCf, ...viaLand);   // IP 受限：中转 → CDN
+    else { head.push(...direct, ...viaRelay, ...viaLand); tail.push(...viaCf); }  // 正常：直连 → 中转 → 出口代理 → CDN
+  }
+  return [...head, ...tail];
+}
+
+function asLinks(nodes) {
+  const out = [];
+  for (const n of nodes) {
+    const nm = encodeURIComponent(n.name);
+    if (n.t === "reality") out.push(`vless://${n.uuid}@${n.server}:${n.port}?${new URLSearchParams({ encryption: "none", flow: "xtls-rprx-vision",
+      security: "reality", sni: n.sni, fp: "chrome", pbk: n.pbk, sid: n.sid, type: "tcp" })}#${nm}`);
+    else if (n.t === "hy2") out.push(`hysteria2://${n.uuid}@${n.server}:${n.port}?${new URLSearchParams({ sni: n.sni, alpn: "h3", insecure: "1", pinSHA256: n.pin })}#${nm}`);
+    else if (n.t === "xhttp") out.push(`vless://${n.uuid}@${n.server}:${n.port}?${new URLSearchParams({ encryption: "none", security: "tls", sni: n.host,
+      alpn: "h2,http/1.1", fp: "chrome", type: "xhttp", host: n.host, path: n.path, mode: "auto" })}#${nm}`);
+  }
+  return b64(out.join("\n"));
+}
+
+const MIRROR = "https://testingcf.jsdelivr.net/gh";
+// 只输出节点列表，给 mihomo 的 proxy-provider 定时拉取
+function clashProxies(nodes) {
+  const ps = [];
+  for (const n of nodes) {
+    if (n.t === "reality") ps.push({ name: n.name, type: "vless", server: n.server, port: n.port, uuid: n.uuid, network: "tcp", udp: true, tls: true,
+      flow: "xtls-rprx-vision", servername: n.sni, "client-fingerprint": "chrome", "reality-opts": { "public-key": n.pbk, "short-id": n.sid, "support-x25519mlkem768": true } });  // Xray 26.9.8+ 要求 ML-KEM，mihomo 只有 chrome 指纹 + 这个开关才发
+    else if (n.t === "hy2") ps.push({ name: n.name, type: "hysteria2", server: n.server, port: n.port, password: n.uuid, sni: n.sni, alpn: ["h3"],
+      "skip-cert-verify": true, fingerprint: n.pin.replace(/:/g, "").toLowerCase() });
+    else if (n.t === "ws") ps.push({ name: n.name, type: "vless", server: n.server, port: n.port, uuid: n.uuid, udp: true, tls: true,
+      servername: n.host, "client-fingerprint": "chrome", network: "ws", "ws-opts": { path: n.path, headers: { Host: n.host } } });
+  }
+  return ps;
+}
+
+// 完整 mihomo 配置。节点不直接写在配置里，而是用 proxy-provider 指回订阅地址，
+// 由内核每小时自己拉一次：端口、SNI、IP 变了，不用客户端更新订阅、也不用重载配置
+const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const landNames = (nodes) => [...new Set(nodes.filter((n) => n.land).map((n) => n.land))];
+function asClash(nodes, subUrl) {
+  const j = (o) => JSON.stringify(o);  // JSON 是合法的 YAML（流式写法）
+  const HC = "https://www.gstatic.com/generate_204";
+  const lands = landNames(nodes), normal = nodes.some((n) => !n.land);
+  return [
+    "# NodePilot 生成，请勿手改（下次更新订阅会覆盖）",
+    "mixed-port: 7890", "allow-lan: false", "mode: rule", "log-level: warning", "ipv6: false",
+    "unified-delay: true", "tcp-concurrent: true", "geodata-mode: true",
+    `geox-url: ${j({ geoip: `${MIRROR}/MetaCubeX/meta-rules-dat@release/geoip.dat`, geosite: `${MIRROR}/MetaCubeX/meta-rules-dat@release/geosite.dat`, mmdb: `${MIRROR}/MetaCubeX/meta-rules-dat@release/country.mmdb` })}`,
+    `dns: ${j({ enable: true, ipv6: false, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+      "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+      nameserver: ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+      "nameserver-policy": { "geosite:geolocation-!cn": ["https://1.1.1.1/dns-query#🚀 节点选择", "https://8.8.8.8/dns-query#🚀 节点选择"] } })}`,
+    "proxy-providers:",
+    "  NodePilot: " + j({ type: "http", url: subUrl + "?format=clash-proxies", interval: 3600, path: "./proxy_providers/nodepilot.yaml",
+      "health-check": { enable: true, url: "https://www.gstatic.com/generate_204", interval: 300 } }),
+    "proxy-groups:",
+    "  - " + j({ name: "🚀 节点选择", type: "select", proxies: [...(normal ? ["♻️ 自动选择"] : []), "DIRECT"], use: ["NodePilot"] }),
+    ...(normal ? ["  - " + j({ name: "♻️ 自动选择", type: "url-test", url: HC, interval: 300, tolerance: 50, use: ["NodePilot"], ...(lands.length ? { "exclude-filter": "^(" + lands.map(reEsc).join("|") + ")$" } : {}) })] : []),
+    "rules:",
+    "  - GEOIP,private,DIRECT,no-resolve",
+    "  - GEOSITE,cn,DIRECT",
+    "  - GEOIP,cn,DIRECT",
+    "  - MATCH,🚀 节点选择",
+    "",
+  ].join("\n");
+}
+
+function asSingbox(nodes) {
+  const obs = [];
+  for (const n of nodes) {
+    if (n.t === "reality") obs.push({ type: "vless", tag: n.name, server: n.server, server_port: n.port, uuid: n.uuid, flow: "xtls-rprx-vision",
+      tls: { enabled: true, server_name: n.sni, utls: { enabled: true, fingerprint: "chrome" }, reality: { enabled: true, public_key: n.pbk, short_id: n.sid } } });
+    else if (n.t === "hy2") obs.push({ type: "hysteria2", tag: n.name, server: n.server, server_port: n.port, password: n.uuid,
+      tls: { enabled: true, server_name: n.sni, alpn: ["h3"], insecure: true } });
+    else if (n.t === "ws") obs.push({ type: "vless", tag: n.name, server: n.server, server_port: n.port, uuid: n.uuid,
+      tls: { enabled: true, server_name: n.host, utls: { enabled: true, fingerprint: "chrome" } },
+      transport: { type: "ws", path: n.path, headers: { Host: n.host } } });
+  }
+  const tags = obs.map((o) => o.tag);
+  const isLand = new Set(nodes.filter((n) => n.land).map((n) => n.name));
+  const normalTags = tags.filter((t) => !isLand.has(t));
+  const mainOut = [...(normalTags.length ? ["♻️ 自动选择"] : []), ...tags, "direct"];
+  const cfg = {
+    log: { level: "warn" },
+    dns: {
+      servers: [
+        { type: "https", tag: "remote", server: "1.1.1.1", detour: "🚀 节点选择" },
+        { type: "https", tag: "local", server: "223.5.5.5" },
+      ],
+      rules: [{ rule_set: "geosite-cn", server: "local" }],
+      final: "remote", strategy: "ipv4_only",
+    },
+    inbounds: [
+      { type: "tun", tag: "tun-in", address: ["172.19.0.1/30"], auto_route: true, strict_route: true },
+      { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 },
+    ],
+    outbounds: [
+      { type: "selector", tag: "🚀 节点选择", outbounds: mainOut, default: mainOut[0] },
+      ...(normalTags.length ? [{ type: "urltest", tag: "♻️ 自动选择", outbounds: normalTags, url: "https://www.gstatic.com/generate_204", interval: "5m", tolerance: 50 }] : []),
+      ...obs,
+      { type: "direct", tag: "direct" },
+    ],
+    route: {
+      rules: [
+        { action: "sniff" },
+        { protocol: "dns", action: "hijack-dns" },
+        { ip_is_private: true, outbound: "direct" },
+        { rule_set: ["geosite-cn", "geoip-cn"], outbound: "direct" },
+      ],
+      rule_set: [
+        { type: "remote", tag: "geosite-cn", format: "binary", url: `${MIRROR}/SagerNet/sing-geosite@rule-set/geosite-cn.srs`, download_detour: "direct" },
+        { type: "remote", tag: "geoip-cn", format: "binary", url: `${MIRROR}/SagerNet/sing-geoip@rule-set/geoip-cn.srs`, download_detour: "direct" },
+      ],
+      final: "🚀 节点选择", auto_detect_interface: true, default_domain_resolver: "local",
+    },
+  };
+  return JSON.stringify(cfg, null, 1);
+}
+
+function subFormat(req, url) {
+  const f = (url.searchParams.get("format") || "").toLowerCase();
+  if (f === "clash-proxies") return f;
+  if (["clash", "mihomo", "singbox", "sing-box", "v2ray", "base64"].includes(f)) return f === "mihomo" ? "clash" : f === "sing-box" ? "singbox" : f === "base64" ? "v2ray" : f;
+  const ua = req.headers.get("user-agent") || "";
+  if (/clash|mihomo|stash|meta/i.test(ua)) return "clash";
+  if (/sing-box|\bsf[aimt]\b|hiddify|karing/i.test(ua)) return "singbox";
+  return "v2ray";
+}
+
+async function subscription(env, token, fmt, subUrl) {
+  const u = await env.DB.prepare("SELECT * FROM users WHERE sub_token=? AND enabled=1").bind(token).first();
+  if (!u) return null;
+  const info = `upload=${u.up}; download=${u.down}; total=${u.quota}; expire=${Math.floor(u.expire_at / 1000)}`;
+  const nodes = u.blocked ? [] : await nodeList(env, u);
+  if (fmt === "clash") return { body: asClash(nodes, subUrl), info, type: "text/yaml; charset=utf-8", file: "NodePilot.yaml" };
+  if (fmt === "clash-proxies") {
+    const ps = clashProxies(nodes);
+    return { body: ps.length ? "proxies:\n" + ps.map((p) => "  - " + JSON.stringify(p)).join("\n") + "\n" : "proxies: []\n", info, type: "text/yaml; charset=utf-8" };
+  }
+  if (fmt === "singbox") return { body: asSingbox(nodes), info, type: "application/json; charset=utf-8", file: "NodePilot.json" };
+  return { body: asLinks(nodes), info, type: "text/plain; charset=utf-8" };
+}
+
+/* ---------------- 入口 ---------------- */
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    try {
+      if (p === "/" && req.method === "GET") {
+        return new Response(UI, { headers: {
+          "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY",
+          "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        } });
+      }
+      await ensureSchema(env);
+      if (p === "/api/setup" && (req.method === "GET" || req.method === "POST")) return setup(req, env);
+      if (p === "/agent.py") return new Response(AGENT, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" } });
+      if (p === "/install.sh") return new Response(INSTALL.replaceAll("__PANEL__", url.origin), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" } });
+
+      let r;
+      if ((r = p.match(/^\/s\/([A-Za-z0-9]{16,64})$/))) {
+        const sub = await subscription(env, r[1], subFormat(req, url), url.origin + url.pathname);
+        if (sub == null) return new Response("Not Found", { status: 404 });
+        const hd = { "content-type": sub.type, "cache-control": "no-store", "profile-update-interval": "6", "subscription-userinfo": sub.info };
+        if (sub.file) hd["content-disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(sub.file)}`;
+        return new Response(sub.body, { headers: hd });
+      }
+
+      if (p.startsWith("/api/agent/")) {
+        if (req.method !== "POST") return bad("method", 405);
+        const s = await agentAuth(req, env);
+        if (!s) return bad("unauthorized", 401);
+        if (p === "/api/agent/hello") return agentHello(req, env, s);
+        if (p === "/api/agent/check") return agentCheck(req, env, s);
+        if (p === "/api/agent/cfips") return agentCfIps(req, env, s);
+        if (p === "/api/agent/traffic") return agentTraffic(req, env, s);
+        return bad("not found", 404);
+      }
+
+      if (p === "/api/login" && req.method === "POST") return login(req, env);
+      if (p === "/api/logout" && req.method === "POST")
+        return json({ ok: true }, 200, { "set-cookie": "np_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+      if (p.startsWith("/api/")) {
+        if (!(await sessionOk(req, env))) return bad("请先登录", 401);
+        return admin(req, env, url);
+      }
+      return new Response("Not Found", { status: 404 });
+    } catch (e) {
+      return bad("面板出错：" + (e.message || e), 500);
+    }
+  },
+
+  async scheduled(_ev, env, ctx) {
+    ctx.waitUntil(ensureSchema(env).then(() => cron(env)));
+  },
+};

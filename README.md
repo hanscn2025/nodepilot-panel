@@ -1,0 +1,63 @@
+# NodePilot
+
+自己部署的节点管理面板。面板跑在你自己的 Cloudflare 账号里（免费额度够用），VPS 上只装一个小程序（Agent），其余都在网页上完成。
+
+- **一键接入 VPS**：复制一行命令到 VPS 上运行，自动装好 Xray 和 VLESS Reality 线路
+- **被封自动处理**：每小时用国内三网探针检测；端口受限自动换端口，IP 受限自动切到 CDN 线路
+- **CF 优选 IP 全自动**：国内探针测速，订阅里始终是最快的几个
+- **订阅自动适配客户端**：v2rayN / Shadowrocket / Clash Meta (mihomo) / sing-box
+- **多用户**：流量限额、到期时间、Telegram 告警
+- **中转入口**：自己的中转 VPS 或买的转发服务，一键加到订阅里
+
+## 部署
+
+需要：一个 Cloudflare 账号、一个 GitHub 账号、至少一台 VPS（Debian / Ubuntu / CentOS / Rocky / Alma，x86_64 或 ARM64，root 权限）。
+
+### 1. 部署面板
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hanscn2025/nodepilot-panel)
+
+点上面的按钮，按提示登录 Cloudflare 和 GitHub，一路默认即可。数据库会自动创建。
+
+### 2. 设置管理员密码
+
+部署完成后打开面板地址（`https://nodepilot.<你的子域>.workers.dev`），**马上**设置管理员密码。在你设置之前，任何打开这个地址的人都能设置。
+
+### 3. 绑定自己的域名（强烈建议）
+
+`workers.dev` 在国内大多打不开，客户端更新订阅会失败。
+
+在 Cloudflare 后台：Workers 和 Pages → nodepilot → 设置 → 域和路由 → 添加 → 自定义域，填一个托管在 Cloudflare 的子域名，例如 `np.example.com`。之后都用这个地址打开面板。
+
+### 4. 接入 VPS
+
+面板里点「添加节点」，复制安装命令，在 VPS 上用 root 运行。1～2 分钟后节点显示在线。
+
+### 5. 新建用户，导入订阅
+
+「用户」→「新建用户」，复制订阅链接，导入客户端即可使用。
+
+## 可选功能
+
+| 功能 | 在哪设置 | 作用 |
+|---|---|---|
+| CDN 线路 | 添加节点时填「CDN 域名」 | IP 受限时的备用线路，需要一个托管在 Cloudflare 的域名 |
+| Telegram 告警 | 设置 → 通知 | 节点离线、IP 受限、有人登录面板时通知你 |
+| 自动改 DNS | 设置 → 集成 | VPS 换 IP 后自动更新 CDN 域名的解析 |
+
+## 更新
+
+- **面板**：把本仓库的最新代码更新到你部署时创建的仓库，Cloudflare 会自动重新部署，数据库结构自动升级。
+- **Agent**：在 VPS 上运行：
+
+  ```bash
+  curl -fsSL https://<你的面板地址>/install.sh | bash -s -- --update https://<你的面板地址>
+  ```
+
+## 常见问题
+
+**节点一直显示「待安装」**：确认命令是用 root 运行的；VPS 要能访问你的面板地址和 GitHub（下载 Xray）。查看日志：`journalctl -u nodepilot-agent -f`。
+
+**订阅更新失败**：多半是用了 `workers.dev` 地址，按第 3 步绑定自己的域名。
+
+**忘记面板密码**：在 Cloudflare 后台 → D1 → nodepilot → 控制台，执行 `DELETE FROM settings WHERE k='pw'`，再打开面板重新设置。
