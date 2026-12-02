@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -540,7 +540,7 @@ def test_land(l):
         if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
             res.update(ok=True, ip=ip, ms=round(float(out[-1].split()[1]) * 1000))
             return res
-    res["err"] = {5: "解析不了落地地址", 7: "连不上落地", 28: "超时", 97: "落地拒绝（账号密码不对？）"}.get(r.returncode, f"失败（curl {r.returncode}）")
+    res["err"] = {5: "无法解析代理地址", 7: "无法连接代理", 28: "连接超时", 97: "代理认证失败"}.get(r.returncode, f"检测失败（curl 退出码 {r.returncode}）")
     return res
 
 
@@ -569,13 +569,13 @@ def test_relay(x, sni):
                 t.do_handshake()
         res.update(ok=True, ms=round((time.time() - t0) * 1000))
     except socket.timeout:
-        res["err"] = "超时"
+        res["err"] = "连接超时"
     except ConnectionRefusedError:
         res["err"] = "入口拒绝连接"
     except socket.gaierror:
-        res["err"] = "解析不了入口地址"
+        res["err"] = "无法解析入口地址"
     except (ssl.SSLError, ConnectionResetError, OSError) as e:
-        res["err"] = "握手失败（转发目标不对？）" if isinstance(e, (ssl.SSLError, ConnectionResetError)) else f"连接失败：{str(e)[:60]}"
+        res["err"] = "TLS 握手失败，请检查转发目标" if isinstance(e, (ssl.SSLError, ConnectionResetError)) else f"连接失败：{str(e)[:60]}"
     return res
 
 

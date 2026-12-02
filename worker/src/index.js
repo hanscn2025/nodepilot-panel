@@ -16,7 +16,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.17.0";
+const PANEL_VERSION = "0.18.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -1040,7 +1040,7 @@ async function agentHello(req, env, s) {
       const info = { ok: !!x.ok, ip: ip4.test(x.ip || "") ? x.ip : "", ms: Math.round(+x.ms || 0), err: String(x.err || "").slice(0, 120), at: +x.at || now() };
       if (info.at === old.at) continue;
       await env.DB.prepare("UPDATE landings SET info=? WHERE id=?").bind(JSON.stringify(info), l.id).run();
-      if (old.ok === true && !info.ok) await event(env, s.id, `出口代理「${l.name}」不通：${info.err || "连接失败"}`, true);
+      if (old.ok === true && !info.ok) await event(env, s.id, `出口代理「${l.name}」不可达：${info.err || "连接失败"}`, true);
       else if (old.ok === false && info.ok) await event(env, s.id, `出口代理「${l.name}」已恢复，出口 ${info.ip}`, true);
     }
   }
@@ -1055,7 +1055,7 @@ async function agentHello(req, env, s) {
       const info = { ok: !!y.ok, ms: Math.round(+y.ms || 0), err: String(y.err || "").slice(0, 120), at: +y.at || now() };
       if (info.at === old.at) continue;
       await env.DB.prepare("UPDATE relays SET info=? WHERE id=?").bind(JSON.stringify(info), x.id).run();
-      if (old.ok === true && !info.ok) await event(env, s.id, `加速线路「${x.name}」不通：${info.err || "连接失败"}`, true);
+      if (old.ok === true && !info.ok) await event(env, s.id, `加速线路「${x.name}」不可达：${info.err || "连接失败"}`, true);
       else if (old.ok === false && info.ok) await event(env, s.id, `加速线路「${x.name}」已恢复`, true);
     }
   }
