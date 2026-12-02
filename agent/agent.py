@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -99,14 +99,27 @@ def sh(*cmd, check=False):
 
 
 # ---------------- xray 安装 ----------------
+XRAY_FILES = ("np-xray", "geoip.dat", "geosite.dat")
+
+
+def xray_latest_tag():
+    st, body = http("GET", "https://api.github.com/repos/XTLS/Xray-core/releases/latest")
+    if st != 200:
+        raise RuntimeError("取不到 xray 最新版本")
+    return json.loads(body)["tag_name"]
+
+
 def ensure_xray():
     if os.path.exists(XRAY):
         return
     log("下载 xray …")
-    st, body = http("GET", "https://api.github.com/repos/XTLS/Xray-core/releases/latest")
-    if st != 200:
-        raise RuntimeError("取不到 xray 最新版本")
-    tag = json.loads(body)["tag_name"]
+    tag = xray_latest_tag()
+    download_xray(tag, XRAY_DIR)
+    log("xray 已安装：", tag)
+
+
+def download_xray(tag, dest):
+    """下载官方发布包并校验 SHA256，解压 xray 和规则文件到 dest"""
     arch = "arm64-v8a" if platform.machine().lower() in ("aarch64", "arm64") else "64"
     base = f"https://github.com/XTLS/Xray-core/releases/download/{tag}/Xray-linux-{arch}.zip"
     st, z = http("GET", base, timeout=120)
@@ -116,13 +129,41 @@ def ensure_xray():
     want = re.search(rb"SHA2-256=\s*([0-9a-f]{64})", dgst)
     if not want or hashlib.sha256(z).hexdigest() != want.group(1).decode():
         raise RuntimeError("xray 校验失败")
-    os.makedirs(XRAY_DIR, exist_ok=True)
+    os.makedirs(dest, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(z)) as zf:
         for name in ("xray", "geoip.dat", "geosite.dat"):
-            with zf.open(name) as src, open(f"{XRAY_DIR}/{'np-xray' if name == 'xray' else name}", "wb") as dst:
+            with zf.open(name) as src, open(f"{dest}/{'np-xray' if name == 'xray' else name}", "wb") as dst:
                 shutil.copyfileobj(src, dst)
-    os.chmod(XRAY, 0o755)
-    log("xray 已安装：", tag)
+    os.chmod(f"{dest}/np-xray", 0o755)
+
+
+def upgrade_xray():
+    """升级 Xray 内核：新内核先校验现有配置，通过才替换；重启后没跑起来就换回旧版本"""
+    cur, tag = xray_version(), xray_latest_tag()
+    if tag.lstrip("v") == cur:
+        log(f"Xray 已是最新 {cur}")
+        return
+    tmp = f"{XRAY_DIR}/.new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    download_xray(tag, tmp)
+    t = sh(f"{tmp}/np-xray", "run", "-test", "-c", XRAY_CONF)
+    if t.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f"Xray {tag} 不兼容当前配置，已放弃升级：{(t.stdout + t.stderr).strip()[-200:]}")
+    for f in XRAY_FILES:
+        if os.path.exists(f"{XRAY_DIR}/{f}"):
+            os.replace(f"{XRAY_DIR}/{f}", f"{XRAY_DIR}/{f}.bak")
+        os.replace(f"{tmp}/{f}", f"{XRAY_DIR}/{f}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    sh("systemctl", "restart", XRAY_UNIT)
+    time.sleep(3)
+    if not xray_running():
+        for f in XRAY_FILES:
+            if os.path.exists(f"{XRAY_DIR}/{f}.bak"):
+                os.replace(f"{XRAY_DIR}/{f}.bak", f"{XRAY_DIR}/{f}")
+        sh("systemctl", "restart", XRAY_UNIT)
+        raise RuntimeError(f"Xray {tag} 启动失败，已换回 {cur}")
+    log(f"Xray 内核已升级：{cur} → {tag.lstrip('v')}")
 
 
 def xray_version():
@@ -936,6 +977,12 @@ def main():
                 check_relays(state)
             if "upgrade" in acts:
                 upgrade(panel)
+            if "upgrade_xray" in acts:
+                try:
+                    upgrade_xray()
+                except Exception as e:
+                    err = str(e)[:300]
+                    log("内核升级：", err)
             if "refresh_ip" in acts:
                 ip_at = 0                                   # 下一轮立刻重新获取公网 IP
             force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)

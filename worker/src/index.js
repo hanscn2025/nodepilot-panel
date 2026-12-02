@@ -5,6 +5,7 @@
 //   ADMIN_PASSWORD_HASH 可选 secret，格式 "pbkdf2:<迭代次数>:<salt hex>:<hash hex>"。不设时第一次打开面板让用户设密码
 //   SESSION_SECRET      可选 secret；不设时自动生成并存进 D1
 
+import CHANGELOG from "./changelog.js";
 import UI from "./ui.html";
 import AGENT from "../../agent/agent.py";
 import INSTALL from "../../agent/install.sh";
@@ -16,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.22.1";
+const PANEL_VERSION = "0.23.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -408,7 +409,8 @@ async function state(env) {
   const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
-    ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")) };
+    ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")),
+    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse((await setting(env, "xray_latest")) || "{}").v || "" };
   // 最近 30 天的流量明细（北京时间）：总趋势、每个节点每天、每个用户近 7 天、本月
   const dayAgo = (n) => new Date(now() + 8 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
   const since = dayAgo(29), week = dayAgo(6), month = today().slice(0, 8) + "01";
@@ -438,14 +440,30 @@ async function gh(token, path, init = {}) {
   if (!r.ok) throw new Error(r.status === 401 ? "GitHub 令牌无效或已过期" : r.status === 403 || r.status === 404 ? "令牌没有这个仓库的权限，或仓库不存在" : `GitHub 返回 ${r.status}：${d.message || ""}`);
   return d;
 }
+// 上游最新版本和更新日志（version.json：{ version, date, notes, history: [{v, date, notes}] }），缓存 1 小时
 async function latestVersion(env, force) {
   if (!UPSTREAM || UPSTREAM.includes("__")) return null;
   const c = JSON.parse((await setting(env, "upd_latest")) || "{}");
   if (!force && c.v && now() - c.at < 3600e3) return c.v;
   const r = await fetch(`https://raw.githubusercontent.com/${UPSTREAM}/main/version.json`, { signal: AbortSignal.timeout(6000) }).catch(() => null);
-  const v = r && r.ok ? (await r.json().catch(() => ({}))).version : null;
-  if (v) await setSetting(env, "upd_latest", JSON.stringify({ v, at: now() }));
+  const j = r && r.ok ? await r.json().catch(() => ({})) : {};
+  const v = typeof j.version === "string" ? j.version : null;
+  if (v) {
+    const hist = (Array.isArray(j.history) ? j.history : [{ v, date: j.date, notes: j.notes }])
+      .filter((x) => x && typeof x.v === "string" && verLt(PANEL_VERSION, x.v)).slice(0, 10)
+      .map((x) => ({ v: x.v, date: String(x.date || ""), notes: (Array.isArray(x.notes) ? x.notes : []).slice(0, 10).map(String) }));
+    await setSetting(env, "upd_latest", JSON.stringify({ v, at: now(), hist }));
+  }
   return v || c.v || null;
+}
+// Xray 官方最新版本：读 releases/latest 的跳转地址（不占 GitHub API 额度），缓存 1 天
+async function xrayLatest(env, force) {
+  const c = JSON.parse((await setting(env, "xray_latest")) || "{}");
+  if (!force && c.v && now() - c.at < 864e5) return c.v;
+  const r = await fetch("https://github.com/XTLS/Xray-core/releases/latest", { redirect: "manual", headers: { "user-agent": "NodePilot" }, signal: AbortSignal.timeout(6000) }).catch(() => null);
+  const m = (r?.headers.get("location") || "").match(/\/tag\/v?([\d.]+)$/);
+  if (m) await setSetting(env, "xray_latest", JSON.stringify({ v: m[1], at: now() }));
+  return m ? m[1] : c.v || null;
 }
 const KEEP = new Set(["wrangler.toml", "wrangler.json", "wrangler.jsonc"]);   // 用户仓库里的部署配置不覆盖
 async function runUpdate(env) {
@@ -476,7 +494,7 @@ async function runUpdate(env) {
    导出节点、线路、用户、加速线路、出口代理、CF 优选 IP 和设置；不含事件日志、检测记录、每日流量明细。
    登录密码、会话密钥、两步验证不导出也不导入：导入后仍用当前面板的密码登录。 */
 const BACKUP_TABLES = ["settings", "servers", "routes", "users", "landings", "relays", "cf_ips"];
-const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest"]);
+const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest"]);
 async function exportBackup(env) {
   const tables = {};
   for (const t of BACKUP_TABLES) {
@@ -589,6 +607,14 @@ async function admin(req, env, url) {
       const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade");
       await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), id).run();
       await event(env, id, `Agent 升级：${s.agent_version} → ${AGENT_LATEST}`);
+      return json({ ok: true });
+    }
+    if (a === "upgrade_xray") {
+      if (!s.agent_version || verLt(s.agent_version, "0.18.0")) return bad("先把这个节点的 Agent 升级到 0.18.0 以上");
+      const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade_xray");
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      const to = await xrayLatest(env);
+      await event(env, id, `Xray 内核升级：${s.xray_version || "未知"} → ${to || "最新版"}`);
       return json({ ok: true });
     }
     if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays") {
@@ -862,7 +888,7 @@ async function admin(req, env, url) {
     await event(env, null, `导入了备份：${counts.servers} 个节点、${counts.users} 个用户、${counts.relays || 0} 条加速线路、${counts.landings || 0} 个出口代理`, true);
     return json({ ok: true, counts });
   }
-  if (p === "/api/update/check" && m === "POST") return json({ latest: await latestVersion(env, true) });
+  if (p === "/api/update/check" && m === "POST") { await xrayLatest(env, true); return json({ latest: await latestVersion(env, true) }); }
   if (p === "/api/update/config" && m === "POST") {
     if (body.clear) { await setSetting(env, "gh_token", null); await setSetting(env, "gh_repo", null); return json({ ok: true }); }
     const repo = String(body.repo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/$/g, "");
@@ -1195,7 +1221,18 @@ async function agentTraffic(req, env, s) {
   return json({ ok: true });
 }
 
+// 有新版本时记一条事件并推送一次（带更新内容）
+async function checkUpdates(env) {
+  await xrayLatest(env).catch(() => {});
+  const v = await latestVersion(env).catch(() => null);
+  if (!v || !verLt(PANEL_VERSION, v) || (await setting(env, "upd_notified")) === v) return;
+  const hist = JSON.parse((await setting(env, "upd_latest")) || "{}").hist || [];
+  const notes = hist.flatMap((x) => x.notes).slice(0, 6).map((n) => `· ${n}`).join("\n");
+  await setSetting(env, "upd_notified", v);
+  await event(env, null, `NodePilot 有新版本 v${v}（当前 v${PANEL_VERSION}），可在 设置 → 更新 里升级${notes ? "\n" + notes : ""}`, true);
+}
 async function cron(env) {
+  await checkUpdates(env);
   const servers = (await env.DB.prepare("SELECT id, last_seen, alerts FROM servers WHERE status!='new'").all()).results;
   for (const s of servers) {
     const a = JSON.parse(s.alerts || "{}");

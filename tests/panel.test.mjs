@@ -245,6 +245,18 @@ test("概览和详情页的数据：新建用户返回编号，流量趋势按�
   await api("DELETE", `/api/users/${r.data.id}`);
 });
 
+test("发版检查：面板版本号和更新日志第一条一致，状态里带更新日志", async () => {
+  const src = fs.readFileSync(path.join(ROOT, "worker", "src", "index.js"), "utf8");
+  const ver = src.match(/PANEL_VERSION = "([\d.]+)"/)[1];
+  const st = await state();
+  assert.equal(st.ver.panel, ver);
+  assert.equal(st.ver.changelog[0].v, ver, "发版时 changelog.js 要先写这个版本的更新内容");
+  assert.ok(st.ver.changelog[0].notes.length > 0);
+  assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "upgrade_xray" })).status, 200);
+  const h = await hello(srvToken, { applied_version: st.servers[0].version });
+  assert.ok(h.actions.includes("upgrade_xray"), "升级内核指令随心跳下发给 Agent");
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");

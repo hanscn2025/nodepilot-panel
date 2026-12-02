@@ -217,6 +217,50 @@ class IspTest(unittest.TestCase):
         self.assertEqual(agent.isp_stats(d), {"电信": [1, 2], "联通": [1, 1], "移动": [1, 1]}, "按 ASN 归到三家运营商，未完成的不算")
 
 
+class XrayUpgradeTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        for f in agent.XRAY_FILES:
+            with open(f"{self.d}/{f}", "w") as fh:
+                fh.write("old")
+        self.p = mock.patch.multiple(agent, XRAY_DIR=self.d, XRAY=f"{self.d}/np-xray")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def files(self):
+        return {f: open(f"{self.d}/{f}").read() for f in agent.XRAY_FILES}
+
+    def run_upgrade(self, test_rc=0, running=True):
+        def fake_dl(tag, dest):
+            os.makedirs(dest, exist_ok=True)
+            for f in agent.XRAY_FILES:
+                with open(f"{dest}/{f}", "w") as fh:
+                    fh.write("new")
+        sh = lambda *c, **k: subprocess.CompletedProcess(c, test_rc if "-test" in c else 0, "", "bad config" if test_rc else "")
+        with mock.patch.object(agent, "xray_version", return_value="25.1.1"), mock.patch.object(agent, "xray_latest_tag", return_value="v26.1.1"), \
+             mock.patch.object(agent, "download_xray", side_effect=fake_dl), mock.patch.object(agent, "sh", side_effect=sh), \
+             mock.patch.object(agent, "xray_running", return_value=running), mock.patch.object(agent.time, "sleep"):
+            agent.upgrade_xray()
+
+    def test_upgrade_ok(self):
+        self.run_upgrade()
+        self.assertEqual(set(self.files().values()), {"new"})
+
+    def test_incompatible_config_keeps_old(self):
+        with self.assertRaisesRegex(RuntimeError, "不兼容"):
+            self.run_upgrade(test_rc=1)
+        self.assertEqual(set(self.files().values()), {"old"}, "新内核校验不过，旧内核不能动")
+
+    def test_start_failure_rolls_back(self):
+        with self.assertRaisesRegex(RuntimeError, "换回"):
+            self.run_upgrade(running=False)
+        self.assertEqual(set(self.files().values()), {"old"}, "新内核起不来要换回旧的")
+
+
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
         with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:

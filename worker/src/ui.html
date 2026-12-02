@@ -337,6 +337,12 @@ select{appearance:auto}
   .share{flex-direction:column;align-items:center}
   .att{padding:12px 16px;flex-wrap:wrap}.att>.sp{flex-basis:calc(100% - 36px)}.att .btn{margin-left:36px}
 }
+.upd{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+.rel{margin-top:14px;display:flex;flex-direction:column;gap:14px}
+.rel-h{display:flex;align-items:baseline;gap:10px}
+.notes{margin:6px 0 0;padding-left:18px;color:var(--fg2);font-size:13.5px;line-height:1.7}
+.upd-cfg{border-left:1px solid var(--line);padding-left:28px}
+@media (max-width:1100px){.upd{grid-template-columns:minmax(0,1fr)}.upd-cfg{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:16px}}
 </style>
 </head>
 <body>
@@ -708,6 +714,7 @@ function attention() {
       A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit, "gauge"); }
     if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
+  if (S.ver.latest && verLt(S.ver.panel, S.ver.latest)) A("info", `NodePilot 有新版本 v${S.ver.latest}`, (S.ver.pending?.[0]?.notes || []).slice(0, 2).join("；") || `当前 v${S.ver.panel}`, "查看更新", () => go("settings", "update"), "up");
   if (S.servers.some((x) => x.gp_info?.bad)) A("warn", "Globalping 令牌无效", "封锁检测已改用各节点的免费额度。", "更新令牌", () => go("settings", "integrations"), "key");
   const rank = { bad: 0, warn: 1, info: 2 };
   return out.sort((a, b) => rank[a.sev] - rank[b.sev]);
@@ -989,9 +996,13 @@ function nodeSettings(s) {
   return h("div", { class: "sgrid" },
     scard("基本信息", null, field("节点名称", name, "用于订阅中的节点名"), field("CDN 域名", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用"),
       h("div", { class: "acts" }, btn("保存", act(async () => { await api("PATCH", `/api/servers/${s.id}`, { name: name.value, cf_host: cfh.value }); await refresh(); toast("已保存"); }), "pri"))),
-    scard("Agent", agentOld(s) ? pill("info", "可升级") : s.agent_version ? pill("ok", "最新") : pill("idle", "未安装"),
-      h("div", { class: "list" }, kv("当前版本", h("span", { class: "mono" }, s.agent_version || "—")), kv("最新版本", h("span", { class: "mono" }, S.ver.agent)), kv("自动升级", S.ver.agentAuto ? "开启" : "关闭")),
-      h("div", { class: "acts" }, agentOld(s) && btn("升级", () => upgradeAgent(s)), btn("重新生成安装命令", () => resetToken(s)))),
+    scard("Agent 与内核", agentOld(s) || xrayOld(s) ? pill("warn", "可升级") : s.agent_version ? pill("ok", "最新") : pill("idle", "未安装"),
+      h("div", { class: "list" }, kv("Agent", h("span", { class: "mono" }, `${s.agent_version || "—"}${agentOld(s) ? ` → ${S.ver.agent}` : ""}`)),
+        kv("Xray 内核", h("span", { class: "mono" }, `${s.xray_version || "—"}${xrayOld(s) ? ` → ${S.ver.xray}` : ""}`)), kv("Agent 自动升级", S.ver.agentAuto ? "开启" : "关闭")),
+      h("div", { class: "acts" }, agentOld(s) && btn("升级 Agent", () => upgradeAgent(s)),
+        xrayOld(s) && btn("升级内核", () => confirmDlg("升级 Xray 内核", `把 Xray 从 ${s.xray_version} 升级到 ${S.ver.xray}。升级时会重启内核，连接会中断几秒；新内核不兼容或启动失败会自动换回。`, "升级", async () => {
+          await api("POST", `/api/servers/${s.id}/action`, { action: "upgrade_xray" }); toast("已通知，约 1 分钟内完成"); await refresh(); })),
+        h("span", { class: "sp" }), btn("重新生成安装命令", () => resetToken(s), "ghost"))),
     scard("删除节点", null, h("div", { class: "mute sm" }, "VPS 上的线路保持当前配置，不再自动维护；挂在它下面的加速线路和出口代理一起删除。"),
       h("div", { class: "acts" }, btn("删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); go("nodes"); }), "danger"))));
 }
@@ -1416,37 +1427,55 @@ function upgradeAgent(s) {
   return act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "upgrade" }); toast("已通知，约 1 分钟内完成升级"); await refresh(); })();
 }
 
+// 版本号里的 v 前缀去掉再比
+const xrayOld = (s) => !!S.ver.xray && !!s.xray_version && verLt(s.xray_version.replace(/^v/, ""), S.ver.xray);
+const noteList = (notes) => h("ul", { class: "notes" }, notes.map((n) => h("li", {}, n)));
 function setUpdate() {
   const V = S.ver, nodes = S.servers.filter((x) => x.status !== "new");
-  const old = nodes.filter(agentOld), newer = V.latest && verLt(V.panel, V.latest);
-  setHead(newer || old.length ? "有可用更新" : "已是最新版本");
+  const newer = !!V.latest && verLt(V.panel, V.latest), oldA = nodes.filter(agentOld), oldX = nodes.filter(xrayOld);
+  setHead(newer ? `面板可更新到 v${V.latest}` : oldA.length || oldX.length ? "有节点组件可升级" : "全部为最新版本");
+  const cur = (V.changelog || []).find((x) => x.v === V.panel);
   const repo = h("input", { value: V.ghRepo, placeholder: "用户名/仓库名" });
   const tok = h("input", { type: "password", autocomplete: "off", placeholder: V.ghToken ? "已设置，留空不修改" : "github_pat_…" });
-  const [auto, autoRow] = cb(V.agentAuto, "有新版本时自动升级");
-  auto.addEventListener("change", act(async () => { await api("POST", "/api/agent-auto", { on: auto.checked }); await refresh(); toast(auto.checked ? "已开启自动升级" : "已关闭自动升级"); }));
   const ready = V.ghRepo && V.ghToken;
-  const panelCard = !V.upstream
-    ? scard("面板", pill("idle", `v${V.panel}`), h("div", { class: "mute sm" }, "此面板通过 wrangler 部署，更新时重新部署即可。"))
-    : scard("面板", !V.latest ? pill("idle", "未检查") : newer ? pill("warn", `可更新到 v${V.latest}`) : pill("ok", "最新"),
-        h("div", { class: "li" }, h("span", { class: "k" }, "当前版本"), h("span", { class: "v mono" }, `v${V.panel}`)),
-        h("div", { class: "li" }, h("span", { class: "k" }, "最新版本"), h("span", { class: "v mono" }, V.latest ? `v${V.latest}` : "—")),
-        h("div", { class: "mute sm", style: "margin-top:12px" }, "新版本提交到部署时创建的仓库后，Cloudflare 自动重新部署。令牌使用 Fine-grained 类型，仅授权该仓库的 Contents 读写。"),
-        field("GitHub 仓库", repo), field("GitHub 令牌", tok),
-        h("div", { class: "acts" },
-          btn("保存", act(async () => { await api("POST", "/api/update/config", { repo: repo.value, token: tok.value }); await refresh(); toast("已连接仓库"); }), ready ? "" : "pri"),
-          btn("检查更新", act(async () => { const d = await api("POST", "/api/update/check"); await refresh(); toast(d.latest ? `最新版本 v${d.latest}` : "暂时检查不到"); }), "ghost"),
+  const check = act(async () => { const d = await api("POST", "/api/update/check"); await refresh(); render(true); toast(d.latest ? `最新版本 v${d.latest}` : "已检查"); });
+  // 面板：版本、更新内容、更新方式
+  const panel = h("div", { class: "card" },
+    h("div", { class: "card-h" }, h("h3", {}, "面板"), newer ? pill("warn", `可更新到 v${V.latest}`) : V.upstream ? pill("ok", "最新") : pill("idle", "手动部署"), h("span", { class: "sp" }),
+      V.upstream ? btn("检查更新", check, "sm", "refresh") : null),
+    h("div", { class: "card-b upd" },
+      h("div", {},
+        h("div", { class: "list" }, kv("当前版本", h("span", { class: "mono" }, `v${V.panel}`)), kv("最新版本", newer ? h("span", { class: "mono c-warn" }, `v${V.latest}`) : V.upstream && !V.checkedAt ? "—" : "已是最新"),
+          kv("检查时间", V.checkedAt ? ago(V.checkedAt) : "—")),
+        newer ? h("div", { class: "rel" }, (V.pending || []).map((x) => h("div", { class: "rel-i" }, h("div", { class: "rel-h" }, h("b", {}, `v${x.v}`), h("span", { class: "mute sm" }, x.date)), noteList(x.notes))))
+        : cur ? h("div", { class: "rel" }, h("div", { class: "rel-i" }, h("div", { class: "rel-h" }, h("b", {}, `v${cur.v} 更新内容`), h("span", { class: "mute sm" }, cur.date)), noteList(cur.notes))) : null),
+      V.upstream ? h("div", { class: "upd-cfg" },
+        h("div", { class: "lbl" }, ic("refresh"), "更新方式"),
+        h("div", { class: "mute sm" }, "每小时自动检查一次；有新版本会出现在概览「需要处理」并推送 Telegram。点「立即更新」把新版本提交到你部署时创建的 GitHub 仓库，Cloudflare 约 2 分钟内自动重新部署。"),
+        field("GitHub 仓库", repo), field("GitHub 令牌", tok, "Fine-grained 令牌，只授权该仓库的 Contents 读写"),
+        h("div", { class: "acts" }, btn("保存", act(async () => { await api("POST", "/api/update/config", { repo: repo.value, token: tok.value }); await refresh(); toast("已连接仓库"); })),
           h("span", { class: "sp" }),
-          ready && btn("立即更新", () => confirmDlg("更新面板", `把 v${V.latest || "最新版"} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
-            const d = await api("POST", "/api/update/run");
-            toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); }), "pri")));
-  const agentCard = scard("Agent", old.length ? pill("warn", `${old.length} 个可升级`) : pill("ok", "全部最新"),
-    h("div", { class: "li" }, h("span", { class: "k" }, "最新版本"), h("span", { class: "v mono" }, V.agent)),
-    nodes.map((x) => h("div", { class: "li" }, h("span", { class: "k" }, x.name),
-      h("span", { class: "v row", style: "gap:8px;flex-wrap:nowrap" }, h("span", { class: "mono " + (agentOld(x) ? "c-warn" : "") }, x.agent_version || "—"),
-        agentOld(x) ? btn("升级", () => upgradeAgent(x), "sm") : null))),
-    h("div", { style: "margin-top:12px" }, autoRow),
-    old.length > 1 && h("div", { class: "acts" }, btn("全部升级", act(async () => { for (const x of old.filter((y) => !agentManual(y))) await api("POST", `/api/servers/${x.id}/action`, { action: "upgrade" }); toast("已通知，约 1 分钟内完成"); await refresh(); }), V.upstream ? "" : "pri")));
-  return h("div", { class: "sgrid" }, panelCard, agentCard);
+          ready && newer && btn(`立即更新到 v${V.latest}`, () => confirmDlg("更新面板", `把 v${V.latest} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
+            const d = await api("POST", "/api/update/run"); toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); }), "pri")))
+      : h("div", { class: "upd-cfg" }, h("div", { class: "lbl" }, ic("refresh"), "更新方式"), h("div", { class: "mute sm" }, "此面板通过 wrangler 部署，拉取新代码后重新运行 wrangler deploy 即可。"))));
+  // 节点组件：Agent 随面板自动升级；Xray 内核手动升级
+  const auto = sw(V.agentAuto, async () => { await api("POST", "/api/agent-auto", { on: !V.agentAuto }); await refresh(); render(true); toast(!V.agentAuto ? "已开启 Agent 自动升级" : "已关闭 Agent 自动升级"); });
+  const comp = h("div", { class: "card" },
+    h("div", { class: "card-h" }, h("h3", {}, "节点组件"), h("span", { class: "mute sm" }, `Agent 最新 ${V.agent} · Xray 内核最新 ${V.xray || "—"}`), h("span", { class: "sp" }),
+      h("label", { class: "row", style: "gap:8px;font-size:13px;cursor:pointer" }, "Agent 自动升级", auto)),
+    h("div", { class: "card-b mute sm", style: "padding-bottom:4px" },
+      "Agent 随面板版本发布：面板更新后，各节点在下一次心跳时自动升级（每 6 小时最多尝试一次）。Xray 内核不自动升级：点「升级内核」后，新内核先校验现有配置，通过才替换，启动失败自动换回旧版本。"),
+    nodes.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
+      h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "Agent"), h("th", {}, "Xray 内核"), h("th", {}))),
+      h("tbody", {}, nodes.map((x) => h("tr", {},
+        h("td", {}, nodeLink(x)),
+        h("td", { class: "mono" }, x.agent_version || "—", agentOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, "可升级") : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
+        h("td", { class: "mono" }, x.xray_version || "—", !x.xray_version ? null : xrayOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, `可升级到 ${V.xray}`) : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
+        h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:6px;justify-content:flex-end" },
+          agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm"),
+          xrayOld(x) && btn("升级内核", () => confirmDlg("升级 Xray 内核", `把「${x.name}」的 Xray 从 ${x.xray_version} 升级到 ${V.xray}。升级时会重启内核，连接会中断几秒；新内核不兼容或启动失败会自动换回。`, "升级", async () => {
+            await api("POST", `/api/servers/${x.id}/action`, { action: "upgrade_xray" }); toast("已通知，约 1 分钟内完成"); await refresh(); }))))))))) : h("div", { class: "empty" }, "还没有节点"));
+  return h("div", { class: "stack" }, panel, comp);
 }
 
 function setBackup() {
