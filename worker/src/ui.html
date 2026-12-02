@@ -560,11 +560,13 @@ function nodeCard(s) {
       pill(stC, stT),
       !isNew && online(s) && !synced && pill("warn", "配置同步中"),
       !isNew && online(s) && !s.xray_running && pill("bad", "Xray 未运行"),
+      agentOld(s) && pill("info", "Agent 可升级"),
       h("span", { class: "sp" }),
       !isNew && h("span", { class: "node-meta hide-m" }, `心跳 ${ago(s.last_seen)} · Xray ${s.xray_version || "—"}`),
       !isNew && btn("封锁检测", actn("check", "已安排，约 1 分钟后出结果"), "sm"),
       menu([
         ["节点设置", () => editServer(s)],
+        agentOld(s) && [`升级 Agent（${s.agent_version} → ${S.ver.agent}）`, () => upgradeAgent(s)],
         !isNew && ["立即优选 CF IP", actn("optimize", "已安排，几分钟内更新")],
         !isNew && ["更换直连端口", () => confirmDlg("更换直连端口", "直连线路换一个随机端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); })],
         !!re?.enabled && ["Reality 目标站", () => targetDialog(s)],
@@ -914,7 +916,9 @@ const SET_TABS = {
   notify: ["通知", "bell"],
   integrations: ["集成", "plug"],
   appearance: ["外观", "auto"],
+  update: ["更新", "up"],
 };
+SVG.up = "M12 19V5M5 12l7-7 7 7";
 SVG.lock = "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4";
 SVG.bell = "M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0";
 SVG.plug = "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4";
@@ -924,7 +928,7 @@ try { SET_TAB = localStorage.getItem("np.settab") || "security"; } catch (e) {}
 function pageSettings() {
   if (!SET_TABS[SET_TAB]) SET_TAB = "security";
   const pick = (k) => { SET_TAB = k; try { localStorage.setItem("np.settab", k); } catch (e) {} render(true); };
-  const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance }[SET_TAB]();
+  const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance, update: setUpdate }[SET_TAB]();
   return h("div", {},
     h("nav", { class: "tabs", "aria-label": "设置分类" }, Object.entries(SET_TABS).map(([k, [t, i]]) =>
       h("button", { class: "tab" + (k === SET_TAB ? " on" : ""), onclick: () => pick(k) }, ic(i), t))),
@@ -966,6 +970,54 @@ function setNotify() {
         S.tg.configured && btn("清除", () => confirmDlg("清除 Telegram 设置", "之后不再发送告警。", "清除", async () => { await api("POST", "/api/settings/telegram", { clear: true }); await refresh(); }), "ghost danger"))),
     scard("告警事件", h("span", { class: "mute sm" }, S.tg.configured && S.tg.chat ? "全部推送" : "连接后推送"),
       ALERTS.map(([k, v]) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k" }, k), h("span", { class: "v sm" }, v)))));
+}
+
+// 版本比较、节点 agent 状态
+const verLt = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); } return false; };
+const agentOld = (s) => s.status !== "new" && s.agent_version && verLt(s.agent_version, S.ver.agent);
+const agentManual = (s) => agentOld(s) && verLt(s.agent_version, S.ver.selfUpgrade);   // 太旧，不认识面板的升级指令
+function upgradeAgent(s) {
+  if (agentManual(s)) {
+    const cmd = `curl -fsSL ${location.origin}/install.sh | bash -s -- --update ${location.origin}`;
+    return dialog(`升级 Agent · ${s.name}`, h("div", {},
+      h("p", { class: "mute sm", style: "margin:14px 0 0" }, `这个节点的 Agent（${s.agent_version}）太旧，需要在 VPS 上用 root 运行一次下面的命令。之后的版本可以在面板里一键升级。`),
+      h("div", { class: "code mono", style: "margin-top:12px" }, cmd)), [["关闭"], ["复制命令", () => { copy(cmd); return false; }, "pri"]]);
+  }
+  return act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "upgrade" }); toast("已通知，约 1 分钟内完成升级"); await refresh(); })();
+}
+
+function setUpdate() {
+  const V = S.ver, nodes = S.servers.filter((x) => x.status !== "new");
+  const old = nodes.filter(agentOld), newer = V.latest && verLt(V.panel, V.latest);
+  setHead(newer || old.length ? "有可用更新" : "已是最新版本");
+  const repo = h("input", { value: V.ghRepo, placeholder: "用户名/仓库名" });
+  const tok = h("input", { type: "password", autocomplete: "off", placeholder: V.ghToken ? "已设置，留空不修改" : "github_pat_…" });
+  const [auto, autoRow] = cb(V.agentAuto, "有新版本时自动升级");
+  auto.addEventListener("change", act(async () => { await api("POST", "/api/agent-auto", { on: auto.checked }); await refresh(); toast(auto.checked ? "已开启自动升级" : "已关闭自动升级"); }));
+  const ready = V.ghRepo && V.ghToken;
+  const panelCard = !V.upstream
+    ? scard("面板", pill("idle", `v${V.panel}`), h("div", { class: "mute sm" }, "这个面板是用 wrangler 自行部署的，更新时重新部署即可。"))
+    : scard("面板", !V.latest ? pill("idle", "未检查") : newer ? pill("warn", `可更新到 v${V.latest}`) : pill("ok", "最新"),
+        h("div", { class: "li" }, h("span", { class: "k" }, "当前版本"), h("span", { class: "v mono" }, `v${V.panel}`)),
+        h("div", { class: "li" }, h("span", { class: "k" }, "最新版本"), h("span", { class: "v mono" }, V.latest ? `v${V.latest}` : "—")),
+        h("div", { class: "mute sm", style: "margin-top:12px" }, "更新会把新版本提交到你部署时创建的 GitHub 仓库，Cloudflare 收到后自动重新部署。需要一个只授权这个仓库、Contents 可读写的 GitHub 令牌（Settings → Developer settings → Fine-grained tokens）。"),
+        field("GitHub 仓库", repo), field("GitHub 令牌", tok),
+        h("div", { class: "acts" },
+          btn("保存", act(async () => { await api("POST", "/api/update/config", { repo: repo.value, token: tok.value }); await refresh(); toast("已连接仓库"); }), ready ? "" : "pri"),
+          btn("检查更新", act(async () => { const d = await api("POST", "/api/update/check"); await refresh(); toast(d.latest ? `最新版本 v${d.latest}` : "暂时检查不到"); }), "ghost"),
+          h("span", { class: "sp" }),
+          ready && btn("立即更新", () => confirmDlg("更新面板", `把 v${V.latest || "最新版"} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
+            const d = await api("POST", "/api/update/run");
+            toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); }), "pri")));
+  const agentCard = scard("Agent", old.length ? pill("warn", `${old.length} 个可升级`) : pill("ok", "全部最新"),
+    h("div", { class: "li" }, h("span", { class: "k" }, "最新版本"), h("span", { class: "v mono" }, V.agent)),
+    nodes.map((x) => h("div", { class: "li" }, h("span", { class: "k" }, x.name),
+      h("span", { class: "v row", style: "gap:8px;flex-wrap:nowrap" }, h("span", { class: "mono " + (agentOld(x) ? "c-warn" : "") }, x.agent_version || "—"),
+        agentOld(x) ? btn("升级", () => upgradeAgent(x), "sm") : null))),
+    h("div", { style: "margin-top:12px" }, autoRow),
+    old.length > 1 && h("div", { class: "acts" }, btn("全部升级", act(async () => { for (const x of old.filter((y) => !agentManual(y))) await api("POST", `/api/servers/${x.id}/action`, { action: "upgrade" }); toast("已通知，约 1 分钟内完成"); await refresh(); }), V.upstream ? "" : "pri")));
+  return h("div", { class: "sgrid" }, panelCard, agentCard);
 }
 
 function setIntegrations() {

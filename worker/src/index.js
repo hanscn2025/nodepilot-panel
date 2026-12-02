@@ -15,6 +15,14 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
   "173.245.48.0/20", "141.101.64.0/18", "108.162.192.0/18"];
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
+// 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
+const PANEL_VERSION = "0.14.0";
+const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
+const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
+// 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
+const UPSTREAM = "hanscn2025/nodepilot-panel";
+const verLt = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); } return false; };
 const SS_METHOD = "2022-blake3-aes-128-gcm";
 const ssKey = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));  // 2022 系列要求 16 字节密钥的 base64
 const SESSION_TTL = 7 * 24 * 3600 * 1000;
@@ -233,7 +241,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "9";
+const SCHEMA_V = "10";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -242,6 +250,7 @@ const ADD_COLS = [
   ["servers", "alerts TEXT NOT NULL DEFAULT '{}'"], ["servers", "target_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "target_extra TEXT NOT NULL DEFAULT ''"],
   ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"],
+  ["servers", "upgrade_at INTEGER NOT NULL DEFAULT 0"],
   ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
 ];
 let schemaOk = false;
@@ -393,7 +402,56 @@ async function state(env) {
   const tg = { configured: !!(await setting(env, "tg_token")), chat: (await setting(env, "tg_chat")) || "" };
   const cfToken = !!(await setting(env, "cf_token"));
   const twofa = !!(await setting(env, "totp_secret"));
-  return { servers, users, events, tg, cfToken, twofa, now: now() };
+  const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
+  const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
+    upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
+    ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")) };
+  return { servers, users, events, tg, cfToken, twofa, ver, now: now() };
+}
+
+/* ---------------- 面板更新（经 GitHub） ----------------
+   一键部署时 Cloudflare 在用户的 GitHub 里建了一个仓库并连上自动部署。更新 = 把公开仓库最新的文件
+   提交到用户的仓库（保留用户自己的 wrangler.toml），Cloudflare 收到推送后自动重新部署。 */
+const GH = "https://api.github.com";
+async function gh(token, path, init = {}) {
+  const r = await fetch(GH + path, { ...init, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json",
+    "user-agent": "NodePilot", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) } });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(r.status === 401 ? "GitHub 令牌无效或已过期" : r.status === 403 || r.status === 404 ? "令牌没有这个仓库的权限，或仓库不存在" : `GitHub 返回 ${r.status}：${d.message || ""}`);
+  return d;
+}
+async function latestVersion(env, force) {
+  if (!UPSTREAM || UPSTREAM.includes("__")) return null;
+  const c = JSON.parse((await setting(env, "upd_latest")) || "{}");
+  if (!force && c.v && now() - c.at < 3600e3) return c.v;
+  const r = await fetch(`https://raw.githubusercontent.com/${UPSTREAM}/main/version.json`, { signal: AbortSignal.timeout(6000) }).catch(() => null);
+  const v = r && r.ok ? (await r.json().catch(() => ({}))).version : null;
+  if (v) await setSetting(env, "upd_latest", JSON.stringify({ v, at: now() }));
+  return v || c.v || null;
+}
+const KEEP = new Set(["wrangler.toml", "wrangler.json", "wrangler.jsonc"]);   // 用户仓库里的部署配置不覆盖
+async function runUpdate(env) {
+  const token = await setting(env, "gh_token"), repo = await setting(env, "gh_repo");
+  if (!token || !repo) throw new Error("先填 GitHub 令牌和仓库");
+  const up = await gh(token, `/repos/${UPSTREAM}/commits/main`);
+  const tree = await gh(token, `/repos/${UPSTREAM}/git/trees/${up.commit.tree.sha}?recursive=1`);
+  const files = tree.tree.filter((x) => x.type === "blob" && !KEEP.has(x.path) && x.size < 5e6);
+  if (files.length > 40) throw new Error("文件太多，请手动更新");
+  const info = await gh(token, `/repos/${repo}`);
+  const ref = await gh(token, `/repos/${repo}/git/ref/heads/${info.default_branch}`);
+  const head = await gh(token, `/repos/${repo}/git/commits/${ref.object.sha}`);
+  const entries = [];
+  for (const f of files) {
+    const b = await gh(token, `/repos/${UPSTREAM}/git/blobs/${f.sha}`);
+    const nb = await gh(token, `/repos/${repo}/git/blobs`, { method: "POST", body: JSON.stringify({ content: b.content.replace(/\n/g, ""), encoding: "base64" }) });
+    entries.push({ path: f.path, mode: f.mode, type: "blob", sha: nb.sha });
+  }
+  const nt = await gh(token, `/repos/${repo}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: head.tree.sha, tree: entries }) });
+  if (nt.sha === head.tree.sha) return { changed: false };
+  const v = (await latestVersion(env, true)) || up.sha.slice(0, 7);
+  const c = await gh(token, `/repos/${repo}/git/commits`, { method: "POST", body: JSON.stringify({ message: `更新到 NodePilot ${v}`, tree: nt.sha, parents: [head.sha] }) });
+  await gh(token, `/repos/${repo}/git/refs/heads/${info.default_branch}`, { method: "PATCH", body: JSON.stringify({ sha: c.sha }) });
+  return { changed: true, version: v, files: entries.length };
 }
 
 async function admin(req, env, url) {
@@ -464,6 +522,13 @@ async function admin(req, env, url) {
     if (a === "refresh_ip") {
       const acts = new Set(JSON.parse(s.actions)); acts.add("refresh_ip"); acts.add("check");
       await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      return json({ ok: true });
+    }
+    if (a === "upgrade") {
+      if (!s.agent_version || verLt(s.agent_version, AGENT_SELF_UPGRADE)) return bad(`这个节点的 Agent 太旧，需要在 VPS 上运行一次升级命令`);
+      const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade");
+      await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), id).run();
+      await event(env, id, `Agent 升级：${s.agent_version} → ${AGENT_LATEST}`);
       return json({ ok: true });
     }
     if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays") {
@@ -713,6 +778,32 @@ async function admin(req, env, url) {
     return r.ok ? json({ ok: true }) : bad(r.error);
   }
 
+  if (p === "/api/update/check" && m === "POST") return json({ latest: await latestVersion(env, true) });
+  if (p === "/api/update/config" && m === "POST") {
+    if (body.clear) { await setSetting(env, "gh_token", null); await setSetting(env, "gh_repo", null); return json({ ok: true }); }
+    const repo = String(body.repo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/$/g, "");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return bad("仓库填 用户名/仓库名，例如 alice/nodepilot");
+    const token = String(body.token || "").trim() || (await setting(env, "gh_token"));
+    if (!token) return bad("请填 GitHub 令牌");
+    try {
+      const d = await gh(token, `/repos/${repo}`);
+      if (!d.permissions?.push) return bad("这个令牌不能写入该仓库，创建令牌时要给 Contents 读写权限");
+    } catch (e) { return bad(e.message); }
+    await setSetting(env, "gh_token", token); await setSetting(env, "gh_repo", repo);
+    await event(env, null, `面板更新：已连接 GitHub 仓库 ${repo}`);
+    return json({ ok: true });
+  }
+  if (p === "/api/update/run" && m === "POST") {
+    if (!UPSTREAM || UPSTREAM.includes("__")) return bad("这个面板不是从公开仓库部署的，不能在这里更新");
+    let res;
+    try { res = await runUpdate(env); } catch (e) { return bad("更新失败：" + e.message); }
+    if (res.changed) await event(env, null, `面板更新：已把 ${res.version} 提交到 GitHub（${res.files} 个文件），Cloudflare 自动部署中`, true);
+    return json(res);
+  }
+  if (p === "/api/agent-auto" && m === "POST") {
+    await setSetting(env, "agent_auto", body.on ? null : "0");
+    return json({ ok: true });
+  }
   if (p === "/api/password" && m === "POST") {
     const stored = await pwHash(env);
     if (!(await checkPw(String(body.old || ""), stored))) return bad("原密码不对");
@@ -905,6 +996,14 @@ async function agentHello(req, env, s) {
   } else if (b.xray_running && alerts.xray) { delete alerts.xray; changed = true; await event(env, s.id, "Xray 已恢复运行", true); }
   if (changed) await env.DB.prepare("UPDATE servers SET alerts=? WHERE id=?").bind(JSON.stringify(alerts), s.id).run();
 
+  // agent 落后于面板自带的版本：自动让它升级（可在设置里关掉；6 小时内只试一次）
+  const av = String(b.agent_version || "");
+  if (av && verLt(av, AGENT_LATEST) && !verLt(av, AGENT_SELF_UPGRADE) && now() - (s.upgrade_at || 0) > 6 * 3600e3
+      && (await setting(env, "agent_auto")) !== "0") {
+    const acts = new Set(JSON.parse((await env.DB.prepare("SELECT actions FROM servers WHERE id=?").bind(s.id).first()).actions)); acts.add("upgrade");
+    await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), s.id).run();
+    await event(env, s.id, `Agent 自动升级：${av} → ${AGENT_LATEST}`);
+  }
   const cur = await env.DB.prepare("SELECT version, actions FROM servers WHERE id=?").bind(s.id).first();
   const out = { version: cur.version, actions: JSON.parse(cur.actions) };
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();

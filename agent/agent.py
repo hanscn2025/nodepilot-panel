@@ -7,9 +7,9 @@ agent 不执行面板发来的任意命令。
 配置：/etc/nodepilot/agent.json  {"panel": "https://np.example.com", "token": "..."}
 运行：systemd 服务 nodepilot-agent（install.sh 会装好）
 """
-import concurrent.futures, hashlib, io, json, os, platform, random, re, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
+import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -462,6 +462,16 @@ def public_ip():
     return ""
 
 
+# ---------------- 升级 ----------------
+def upgrade(panel):
+    """面板让升级：用 systemd-run 在 agent 自己的进程组之外跑安装脚本（脚本最后会重启 agent）"""
+    q = shlex.quote(panel)
+    cmd = f"curl -fsSL {q}/install.sh | bash -s -- --update {q}"
+    unit = f"nodepilot-upgrade-{int(time.time())}"
+    r = sh("systemd-run", f"--unit={unit}", "--collect", "--quiet", "/bin/bash", "-c", cmd)
+    log("开始升级 agent" if r.returncode == 0 else f"升级启动失败：{(r.stderr or r.stdout).strip()[:200]}")
+
+
 # ---------------- 流量统计 ----------------
 PENDING = {}
 
@@ -832,6 +842,8 @@ def main():
                 next_land = time.time() + LAND_EVERY
                 check_lands(state)
                 check_relays(state)
+            if "upgrade" in acts:
+                upgrade(panel)
             if "refresh_ip" in acts:
                 ip_at = 0                                   # 下一轮立刻重新获取公网 IP
             force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)

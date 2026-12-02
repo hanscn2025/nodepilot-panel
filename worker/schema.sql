@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS servers (
   alerts TEXT NOT NULL DEFAULT '{}',     -- 已发出、尚未恢复的告警：offline / xray
   target_info TEXT NOT NULL DEFAULT '{}',  -- agent 上报的伪装站点检测结果
   target_extra TEXT NOT NULL DEFAULT '',   -- 用户自己加的候选伪装站点
+  upgrade_at INTEGER NOT NULL DEFAULT 0,   -- 上次让 agent 自动升级的时间（避免反复触发）
   created_at INTEGER NOT NULL
 );
 
