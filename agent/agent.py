@@ -478,7 +478,8 @@ def upgrade(panel):
 # ---------------- 流量统计 ----------------
 def load_pending():
     try:
-        return {k: {"up": int(v["up"]), "down": int(v["down"])} for k, v in json.load(open(TRAFFIC_FILE)).items()}
+        with open(TRAFFIC_FILE) as f:
+            return {k: {"up": int(v["up"]), "down": int(v["down"])} for k, v in json.load(f).items()}
     except Exception:
         return {}
 

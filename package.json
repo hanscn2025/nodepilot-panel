@@ -2,6 +2,6 @@
   "name": "nodepilot",
   "private": true,
   "type": "module",
-  "scripts": { "deploy": "wrangler deploy", "dev": "wrangler dev" },
+  "scripts": { "deploy": "wrangler deploy", "dev": "wrangler dev", "test": "bash scripts/test.sh" },
   "devDependencies": { "wrangler": "^4.40.0" }
 }

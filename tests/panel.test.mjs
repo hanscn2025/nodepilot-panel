@@ -1,0 +1,233 @@
+// 面板集成测试：起一个真实的本地面板（wrangler dev + 空 D1），像浏览器和 agent 一样调接口。
+// 运行：node --test tests/   （需要 wrangler：默认用 npx wrangler，可用 WRANGLER 环境变量指定路径）
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PORT = 18900 + Math.floor(Math.random() * 90);
+const BASE = `http://127.0.0.1:${PORT}`;
+let dir, proc, cookie = "";
+
+// ---------- 小工具 ----------
+async function call(method, p, body, { auth = true, agent, headers = {} } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) h["content-type"] = "application/json";
+  if (auth) { h.cookie = cookie; h["x-np"] = "1"; }
+  if (agent) h.authorization = "Bearer " + agent;
+  const r = await fetch(BASE + p, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+  const sc = r.headers.get("set-cookie");
+  if (sc && sc.startsWith("np_s=")) cookie = sc.split(";")[0];
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  return { status: r.status, data, headers: r.headers };
+}
+const api = (m, p, b) => call(m, p, b);
+const state = async () => (await api("GET", "/api/state")).data;
+const sub = async (token, fmt, ua) => (await call("GET", `/s/${token}${fmt ? "?format=" + fmt : ""}`, undefined, { auth: false, headers: ua ? { "user-agent": ua } : {} }));
+const links = (b64) => Buffer.from(b64, "base64").toString().split("\n").filter(Boolean);
+const names = (b64) => links(b64).map((l) => decodeURIComponent(l.split("#")[1] || ""));
+const proxies = (yaml) => yaml.split("\n").filter((l) => l.startsWith("  - {")).map((l) => JSON.parse(l.slice(4)));
+async function hello(token, extra = {}) {
+  return (await call("POST", "/api/agent/hello", { agent_version: "0.15.0", xray_version: "26.11.9", xray_running: true, public_ip: "203.0.113.10",
+    applied_version: 0, busy_ports: [], keys: {}, ...extra }, { auth: false, agent: token })).data;
+}
+
+before(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "np-test-"));
+  // 单独的配置：没有 .dev.vars（不预设密码），D1 用空的本地库
+  fs.writeFileSync(path.join(dir, "wrangler.toml"), `name = "nodepilot-test"
+main = "${path.join(ROOT, "worker/src/index.js")}"
+compatibility_date = "2026-11-01"
+rules = [{ type = "Text", globs = ["**/*.html", "**/*.py", "**/*.sh", "**/*.sql"], fallthrough = true }]
+[[d1_databases]]
+binding = "DB"
+database_name = "nodepilot-test"
+`);
+  const [cmd, ...pre] = process.env.WRANGLER ? [process.env.WRANGLER] : ["npx", "--yes", "wrangler"];
+  proc = spawn(cmd, [...pre, "dev", "-c", path.join(dir, "wrangler.toml"), "--port", String(PORT), "--ip", "127.0.0.1",
+    "--persist-to", path.join(dir, "state"), "--log-level", "error"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
+  let out = ""; proc.stdout.on("data", (d) => (out += d)); proc.stderr.on("data", (d) => (out += d));
+  for (let i = 0; i < 120; i++) {
+    try { if ((await fetch(BASE + "/api/setup")).ok) return; } catch {}
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error("wrangler dev 没起来：\n" + out.slice(-2000));
+});
+after(() => { proc?.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+// ---------- 测试（按顺序，共用一个库） ----------
+let srvToken, srvId, user, user2;
+
+test("首次设置：没有密码时要求设置，设置后不能再设", async () => {
+  assert.deepEqual((await call("GET", "/api/setup", undefined, { auth: false })).data, { need: true });
+  assert.equal((await call("POST", "/api/setup", { password: "short" }, { auth: false })).status, 400);
+  const r = await call("POST", "/api/setup", { password: "test-password-123" }, { auth: false });
+  assert.equal(r.status, 200);
+  assert.deepEqual((await call("GET", "/api/setup", undefined, { auth: false })).data, { need: false });
+  assert.equal((await call("POST", "/api/setup", { password: "another-password" }, { auth: false })).status, 403);
+});
+
+test("登录和接口保护", async () => {
+  const saved = cookie; cookie = "";
+  assert.equal((await api("GET", "/api/state")).status, 401);
+  assert.equal((await call("POST", "/api/login", { password: "wrong-password" }, { auth: false })).status, 401);
+  assert.equal((await call("POST", "/api/login", { password: "test-password-123" }, { auth: false })).status, 200);
+  assert.ok(cookie && cookie !== saved);
+  assert.equal((await call("POST", "/api/users", { name: "x" }, { auth: false, headers: { cookie } })).status, 400, "没有 x-np 头的写操作要拒绝");
+});
+
+test("添加节点 + agent 首次心跳：自动建好全部线路，配置下发", async () => {
+  const r = await api("POST", "/api/servers", { name: "洛杉矶", cf_host: "n1.example.com" });
+  srvId = r.data.id; srvToken = r.data.token;
+  assert.equal((await call("POST", "/api/agent/hello", {}, { auth: false, agent: "wrong-token-wrong-token" })).status, 401);
+  const h = await hello(srvToken);
+  assert.ok(h.config, "首次心跳要拿到配置");
+  const kinds = (await state()).servers[0].routes.map((x) => x.kind).sort();
+  assert.deepEqual(kinds, ["cf", "cfws", "hy2", "reality", "ss"]);
+  assert.deepEqual(h.config.routes.map((x) => x.kind).sort(), ["cf", "cfws", "reality"], "hy2 和 ss 默认关闭，不下发");
+  const s = (await state()).servers[0];
+  assert.equal(s.status, "ok");
+  assert.equal(s.public_ip, "203.0.113.10");
+});
+
+test("agent 上报 Reality 公钥后，订阅能生成节点", async () => {
+  const s = (await state()).servers[0];
+  const re = s.routes.find((x) => x.kind === "reality");
+  await hello(srvToken, { applied_version: s.version, keys: { [re.id]: { pbk: "PBKtestPublicKey123", sni: "www.microsoft.com" } } });
+  await api("POST", "/api/users", { name: "张三" });
+  await api("POST", "/api/users", { name: "李四" });
+  [user, user2] = (await state()).users;
+  await call("POST", "/api/agent/cfips", { list: [{ ip: "104.16.1.1", ms: 150 }, { ip: "104.16.1.2", ms: 160 }, { ip: "8.8.8.8", ms: 1 }] }, { auth: false, agent: srvToken });
+
+  // v2rayN：base64 链接
+  const v = await sub(user.sub_token, "v2ray");
+  assert.equal(v.status, 200);
+  const ls = links(v.data);
+  const real = ls.find((l) => l.includes("security=reality"));
+  assert.ok(real.startsWith(`vless://${user.uuid}@203.0.113.10:${re.port}?`));
+  assert.match(real, /pbk=PBKtestPublicKey123/); assert.match(real, /sni=www\.microsoft\.com/); assert.match(real, /flow=xtls-rprx-vision/);
+  const n = names(v.data);
+  assert.equal(n[0], "洛杉矶-直连", "直连排第一");
+  assert.ok(n.includes("洛杉矶-CF优选1") && n.includes("洛杉矶-CF"));
+  assert.ok(!ls.some((l) => l.includes("@8.8.8.8:")), "不是 Cloudflare 的 IP 不能进订阅");
+  assert.match(v.headers.get("subscription-userinfo"), /upload=0; download=0/);
+
+  // Clash：完整配置用 proxy-provider 指回订阅；节点列表里 Reality 必须带 ML-KEM 开关
+  const c = await sub(user.sub_token, null, "clash.meta");
+  assert.match(c.data, /proxy-providers:/); assert.match(c.data, /format=clash-proxies/);
+  const ps = proxies((await sub(user.sub_token, "clash-proxies")).data);
+  const pr = ps.find((x) => x.name === "洛杉矶-直连");
+  assert.equal(pr["reality-opts"]["support-x25519mlkem768"], true);
+  assert.equal(pr["client-fingerprint"], "chrome");
+  assert.ok(ps.some((x) => x.network === "ws"), "Clash 走 WebSocket 版 CDN 线路");
+
+  // sing-box：合法 JSON，有 vless reality 出站
+  const sb = (await sub(user.sub_token, null, "sing-box 1.14")).data;   // 已按 JSON 解析
+  assert.equal(typeof sb, "object", "sing-box 订阅必须是合法 JSON");
+  assert.ok(sb.outbounds.some((o) => o.type === "vless" && o.tls?.reality?.enabled));
+
+  assert.equal((await sub("doesnotexist12345678", "v2ray")).status, 404);
+});
+
+test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", async () => {
+  const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
+  const check = (cn) => call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: cn, cn_tot: 10, in_ok: 8, in_tot: 8 }, { port, cn_ok: cn, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
+  assert.equal((await check(0)).data.verdict, "ip_blocked");
+  let n = names((await sub(user.sub_token, "v2ray")).data);
+  assert.ok(!n.includes("洛杉矶-直连") && n[0].startsWith("洛杉矶-CF"), "受限时没有直连，CDN 在前");
+  await check(10);
+  assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("洛杉矶-直连"), "一次正常还不恢复");
+  await check(10);
+  assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
+});
+
+test("加速线路：转发服务固定直连端口；机场订阅只出现在 Clash 里", async () => {
+  // 第三方转发
+  assert.equal((await api("POST", `/api/servers/${srvId}/relays`, { entry: "bad entry" })).status, 400);
+  await api("POST", `/api/servers/${srvId}/relays`, { name: "香港转发", entry: "hk.example.com:30001" });
+  const n = names((await sub(user.sub_token, "v2ray")).data);
+  assert.ok(n.includes("洛杉矶-香港转发"));
+  const relayLink = links((await sub(user.sub_token, "v2ray")).data).find((l) => l.includes("@hk.example.com:30001"));
+  assert.match(relayLink, /pbk=PBKtestPublicKey123/, "转发节点沿用落地的 Reality 参数");
+  const before = (await state()).servers[0].routes.find((x) => x.kind === "reality").port;
+  await api("POST", `/api/servers/${srvId}/action`, { action: "rotate" });   // 手动换端口仍然允许（会提示改转发目标）
+  assert.notEqual((await state()).servers[0].routes.find((x) => x.kind === "reality").port, before);
+
+  // 机场订阅：只分给李四；落地自动打开 SS
+  const bad = await api("POST", `/api/servers/${srvId}/relays`, { sub_url: "https://example.com/s", filter: "(?=x)" });
+  assert.equal(bad.status, 400);
+  const r = await api("POST", `/api/servers/${srvId}/relays`, { name: "机场", sub_url: "http://127.0.0.1:9/sub", filter: "香港|HK", all_users: false, user_ids: [user2.id] });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.info.ok, false, "拉不到订阅也能保存");
+  assert.equal((await state()).servers[0].routes.find((x) => x.kind === "ss").enabled, 1);
+  assert.ok(!(await sub(user.sub_token, "clash-proxies")).data.includes("dialer-proxy"), "没分给张三");
+  const ps = proxies((await sub(user2.sub_token, "clash-proxies")).data);
+  const chain = ps.find((x) => x.name === "洛杉矶-机场");
+  assert.equal(chain.type, "ss"); assert.equal(chain.cipher, "2022-blake3-aes-128-gcm");
+  assert.equal(chain["dialer-proxy"], "✈️ 洛杉矶-机场 前置");
+  const full = (await sub(user2.sub_token, null, "clash.meta")).data;
+  assert.match(full, /"url":"http:\/\/127\.0\.0\.1:9\/sub"/); assert.match(full, /"filter":"\(\?i\)香港\|HK"/);
+  assert.match(full, /✈️ 洛杉矶-机场 前置/);
+  assert.ok(!names((await sub(user2.sub_token, "v2ray")).data).includes("洛杉矶-机场"), "v2rayN 表达不了链式，不输出");
+  assert.ok(!JSON.stringify((await sub(user2.sub_token, "singbox")).data).includes("洛杉矶-机场"));
+});
+
+test("流量上报、限额和到期", async () => {
+  await call("POST", "/api/agent/traffic", { items: [{ uid: user.id, up: 1000, down: 5000 }, { uid: 0, up: 7, down: 7 }] }, { auth: false, agent: srvToken });
+  let u = (await state()).users.find((x) => x.id === user.id);
+  assert.equal(u.up + u.down, 6000);
+  assert.equal((await state()).servers[0].up + (await state()).servers[0].down, 6014, "节点流量含无用户的 SS/转发流量");
+  await api("PATCH", `/api/users/${user.id}`, { quota_gb: 1 });
+  await call("POST", "/api/agent/traffic", { items: [{ uid: user.id, up: 0, down: 2 * 1024 ** 3 }] }, { auth: false, agent: srvToken });
+  u = (await state()).users.find((x) => x.id === user.id);
+  assert.equal(u.blocked, "quota");
+  assert.equal(links((await sub(user.sub_token, "v2ray")).data).length, 0, "流量用完订阅为空");
+  const h = await hello(srvToken, { applied_version: 0 });
+  assert.ok(!h.config.users.some((x) => x.id === user.id), "用完的用户不再下发给 xray");
+  await api("PATCH", `/api/users/${user.id}`, { quota_gb: 0, expire_at: Date.now() - 1000 });
+  await call("POST", "/api/agent/traffic", { items: [{ uid: user2.id, up: 1, down: 1 }] }, { auth: false, agent: srvToken });   // 触发状态刷新
+  assert.equal((await state()).users.find((x) => x.id === user.id).blocked, "expired");
+  await api("PATCH", `/api/users/${user.id}`, { expire_at: 0 });
+});
+
+test("agent 自动升级：≥0.14.0 的旧版本会收到升级指令，更旧的不会", async () => {
+  const s = (await state()).servers[0];
+  let h = await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version });
+  assert.ok(h.actions.includes("upgrade"));
+  h = await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version });
+  assert.ok(!h.actions.includes("upgrade"), "6 小时内不重复");
+  const r = await api("POST", "/api/servers", { name: "老节点" });
+  h = await hello(r.data.token, { agent_version: "0.13.0" });
+  assert.ok(!h.actions.includes("upgrade"));
+  assert.equal((await api("POST", `/api/servers/${r.data.id}/action`, { action: "upgrade" })).status, 400, "太旧的要手动升级");
+  await api("DELETE", `/api/servers/${r.data.id}`);
+});
+
+test("备份：导出再导入，数据不变，登录密码不变", async () => {
+  await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
+  const ex = await api("GET", "/api/backup");
+  assert.equal(ex.status, 200);
+  assert.match(ex.headers.get("content-disposition"), /nodepilot-backup-/);
+  const b = ex.data;
+  assert.ok(!b.tables.settings.some((x) => x.k === "pw" || x.k === "session_secret"), "不导出登录密码和会话密钥");
+  const before = await state();
+  await api("POST", "/api/users", { name: "导出后新建的" });
+  assert.equal((await api("POST", "/api/restore", { foo: 1 })).status, 400);
+  const bad = structuredClone(b); bad.tables.settings.push({ k: "pw", v: "pbkdf2:1:00:00" });
+  const r = await api("POST", "/api/restore", bad);
+  assert.equal(r.status, 200);
+  const after = await state();
+  assert.deepEqual(after.users.map((u) => [u.id, u.name, u.uuid, u.sub_token]), before.users.map((u) => [u.id, u.name, u.uuid, u.sub_token]));
+  assert.deepEqual(after.servers.map((s) => s.routes.map((x) => [x.kind, x.port, x.enabled])), before.servers.map((s) => s.routes.map((x) => [x.kind, x.port, x.enabled])));
+  assert.equal(after.servers[0].relays.length, before.servers[0].relays.length);
+  assert.equal(after.servers[0].applied_version, 0, "导入后节点要重新拉配置");
+  cookie = "";
+  assert.equal((await call("POST", "/api/login", { password: "test-password-123" }, { auth: false })).status, 200, "密码没被备份里的 pw 覆盖");
+  assert.ok((await hello(srvToken)).config, "节点令牌随备份恢复，agent 照常连上");
+});

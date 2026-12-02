@@ -1,0 +1,195 @@
+"""agent 单元测试：生成 Xray 配置、流量计数、CF 优选排序。不需要 root、Xray 或网络。
+运行：python3 -m unittest discover -s tests
+设置 XRAY_BIN=/path/to/xray 时，额外用真实 Xray 校验生成的配置（xray run -test）。"""
+import importlib.util, json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location("agent", os.path.join(ROOT, "agent", "agent.py"))
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+CFG = {
+    "version": 7, "cf_host": "n1.example.com", "target_extra": [],
+    "routes": [
+        {"id": 1, "kind": "reality", "port": 38296, "params": {"sid": "abcd1234"}},
+        {"id": 2, "kind": "cf", "port": 2053, "params": {"path": "/x1"}},
+        {"id": 3, "kind": "hy2", "port": 51467, "params": {"sni": "www.bing.com"}},
+        {"id": 4, "kind": "cfws", "port": 2083, "params": {"path": "/w1"}},
+        {"id": 5, "kind": "ss", "port": 33157, "params": {"method": "2022-blake3-aes-128-gcm", "key": "AAAAAAAAAAAAAAAAAAAAAA=="}},
+    ],
+    "users": [
+        {"id": 1, "name": "a", "uuid": "11111111-1111-4111-8111-111111111111"},
+        {"id": 3, "name": "b", "uuid": "33333333-3333-4333-8333-333333333333"},
+        {"id": 1, "name": "a", "uuid": "44444444-4444-4444-8444-444444444444", "lid": 9},   # a 经出口代理 9 的派生用户
+    ],
+    "lands": [{"id": 9, "host": "1.2.3.4", "port": 1080, "user": "u", "pass": "p"}],
+    "relays_in": [{"id": 6, "port": 40001, "dest": "203.0.113.20", "dport": 41000}],
+    "relay_checks": [],
+}
+
+
+def build(cfg=CFG, state=None):
+    state = state if state is not None else {"keys": {}}
+    with mock.patch.object(agent, "gen_x25519", return_value=("PRIV", "PUB")), \
+         mock.patch.object(agent, "pick_sni", return_value="www.microsoft.com"), \
+         mock.patch.object(agent, "ensure_cert"), \
+         mock.patch.object(agent, "ensure_hy2_cert", return_value="AA:BB"):
+        return agent.build(cfg, state), state
+
+
+class BuildTest(unittest.TestCase):
+    def test_inbounds(self):
+        c, _ = build()
+        by = {i["tag"]: i for i in c["inbounds"]}
+        self.assertEqual(set(by), {"reality-1", "cf-2", "hy2-3", "cfws-4", "ss-5", "relay-6"})
+        self.assertEqual(by["reality-1"]["port"], 38296)
+        self.assertEqual(by["cf-2"]["streamSettings"]["network"], "xhttp")
+        self.assertEqual(by["cfws-4"]["streamSettings"]["network"], "ws")
+        self.assertEqual(by["hy2-3"]["protocol"], "hysteria")
+
+    def test_reality(self):
+        c, state = build()
+        r = next(i for i in c["inbounds"] if i["tag"] == "reality-1")
+        rs = r["streamSettings"]["realitySettings"]
+        self.assertEqual(rs["privateKey"], "PRIV")
+        self.assertEqual(rs["serverNames"], ["www.microsoft.com"])
+        self.assertEqual(rs["dest"], "www.microsoft.com:443")
+        self.assertEqual(rs["shortIds"], ["abcd1234"])
+        self.assertTrue(all(cl["flow"] == "xtls-rprx-vision" for cl in r["settings"]["clients"]))
+        self.assertEqual(state["keys"]["1"]["pbk"], "PUB", "公钥要记下来报给面板")
+
+    def test_reuses_existing_key(self):
+        state = {"keys": {"1": {"priv": "OLD", "pbk": "OLDPUB", "sni": "www.apple.com"}}}
+        c, _ = build(state=state)
+        rs = next(i for i in c["inbounds"] if i["tag"] == "reality-1")["streamSettings"]["realitySettings"]
+        self.assertEqual((rs["privateKey"], rs["serverNames"][0]), ("OLD", "www.apple.com"), "已有密钥不能重新生成，否则用户全部掉线")
+
+    def test_users_and_emails(self):
+        c, _ = build()
+        emails = [cl["email"] for cl in next(i for i in c["inbounds"] if i["tag"] == "reality-1")["settings"]["clients"]]
+        self.assertEqual(emails, ["u1", "u3", "u1-l9"], "流量按 email 记到用户，出口代理的派生用户带 -l")
+
+    def test_landing_routing(self):
+        c, _ = build()
+        out = next(o for o in c["outbounds"] if o["tag"] == "land-9")
+        self.assertEqual(out["settings"]["servers"][0], {"address": "1.2.3.4", "port": 1080, "users": [{"user": "u", "pass": "p"}]})
+        rule = next(r for r in c["routing"]["rules"] if r.get("outboundTag") == "land-9")
+        self.assertEqual(rule["user"], ["u1-l9"])
+
+    def test_ss_and_relay(self):
+        c, _ = build()
+        ss = next(i for i in c["inbounds"] if i["tag"] == "ss-5")
+        self.assertEqual(ss["protocol"], "shadowsocks")
+        self.assertEqual(ss["settings"], {"method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "network": "tcp,udp"})
+        rl = next(i for i in c["inbounds"] if i["tag"] == "relay-6")
+        self.assertEqual(rl["protocol"], "dokodemo-door")
+        self.assertEqual(rl["settings"], {"address": "203.0.113.20", "port": 41000, "network": "tcp"})
+        direct = {t for r in c["routing"]["rules"] if r.get("outboundTag") == "direct" for t in r.get("inboundTag", [])}
+        self.assertEqual(direct, {"ss-5", "relay-6"})
+
+    def test_safety_rules_first(self):
+        c, _ = build()
+        rules = c["routing"]["rules"]
+        self.assertEqual(rules[0], {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"}, "不能经代理访问 VPS 内网")
+        self.assertEqual(rules[1]["outboundTag"], "block")
+        self.assertEqual(c["api"]["listen"], "127.0.0.1:10885", "统计接口只能监听本机")
+
+    def test_unknown_kind_ignored(self):
+        cfg = dict(CFG, routes=CFG["routes"] + [{"id": 99, "kind": "socks", "port": 1, "params": {}}])
+        c, _ = build(cfg)
+        self.assertNotIn("socks-99", [i["tag"] for i in c["inbounds"]])
+
+    @unittest.skipUnless(os.environ.get("XRAY_BIN"), "设置 XRAY_BIN 后用真实 Xray 校验")
+    def test_real_xray_accepts(self):
+        state = {"keys": {}}
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = os.path.join(d, "c.crt"), os.path.join(d, "c.key")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                            "-days", "1", "-subj", "/CN=t", "-keyout", key, "-out", cert], check=True, capture_output=True)
+            out = subprocess.run([os.environ["XRAY_BIN"], "x25519"], capture_output=True, text=True).stdout
+            priv = [l.split(":", 1)[1].strip() for l in out.splitlines() if "rivate" in l][0]
+            state["keys"]["1"] = {"priv": priv, "pbk": "x", "sni": "www.microsoft.com"}
+            with mock.patch.multiple(agent, CERT=cert, KEY=key, HY_CERT=cert, HY_KEY=key):
+                c, _ = build(state=state)
+            p = os.path.join(d, "x.json")
+            json.dump(c, open(p, "w"))
+            r = subprocess.run([os.environ["XRAY_BIN"], "run", "-test", "-c", p], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class TrafficTest(unittest.TestCase):
+    def setUp(self):
+        fd, self.tmp = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        self.p = mock.patch.object(agent, "TRAFFIC_FILE", self.tmp)
+        self.p.start()
+        agent.PENDING.clear()
+
+    def tearDown(self):
+        self.p.stop()
+        agent.PENDING.clear()
+        os.remove(self.tmp)
+
+    def read(self):
+        with open(self.tmp) as f:
+            return json.load(f)
+
+    def stats(self, items):
+        out = json.dumps({"stat": [{"name": n, "value": v} for n, v in items]})
+        return mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, out, ""))
+
+    def test_collect_and_persist(self):
+        with self.stats([("user>>>u1>>>traffic>>>uplink", 100), ("user>>>u1>>>traffic>>>downlink", 900),
+                         ("user>>>u1-l9>>>traffic>>>downlink", 50), ("inbound>>>ss-5>>>traffic>>>uplink", 7),
+                         ("inbound>>>relay-6>>>traffic>>>downlink", 3), ("inbound>>>reality-1>>>traffic>>>downlink", 999),
+                         ("user>>>u3>>>traffic>>>uplink", 0)]):
+            agent.collect_traffic()
+            agent.collect_traffic()   # 每分钟一次，累加
+        self.assertEqual(agent.PENDING, {"1": {"up": 200, "down": 1900}, "0": {"up": 14, "down": 6}},
+                         "出口代理的派生用户算回本人；SS/转发记到节点；Reality 入站总量不重复计；0 不记")
+        self.assertEqual(self.read(), agent.PENDING, "落盘，重启不丢")
+        self.assertEqual(agent.load_pending(), agent.PENDING)
+
+    def test_report_clears_only_on_success(self):
+        agent.PENDING.update({"1": {"up": 1, "down": 2}})
+        with mock.patch.object(agent, "http", return_value=(500, b"")) as h:
+            agent.report_traffic("https://p", "t")
+        self.assertEqual(agent.PENDING, {"1": {"up": 1, "down": 2}}, "上报失败要留着下次再报")
+        with mock.patch.object(agent, "http", return_value=(200, b"{}")) as h:
+            agent.report_traffic("https://p", "t")
+            self.assertEqual(h.call_args[0][2], {"items": [{"uid": 1, "up": 1, "down": 2}]})
+        self.assertEqual(agent.PENDING, {})
+        self.assertEqual(self.read(), {})
+
+    def test_nothing_to_report(self):
+        with mock.patch.object(agent, "http") as h:
+            agent.report_traffic("https://p", "t")
+        h.assert_not_called()
+
+
+class RankTest(unittest.TestCase):
+    def test_rank_cf(self):
+        score = {
+            "1.1.1.1": {"ms": 150, "r": [0.9, 1.0], "l": [0, 0]},
+            "2.2.2.2": {"ms": 140, "r": [0.8, 0.8], "l": [0, 0]},
+            "3.3.3.3": {"ms": 100, "r": [0.5], "l": [0.5, 0.5]},   # 丢包太多
+            "4.4.4.4": {"ms": 0, "r": [0.1], "l": [0]},           # 没测通
+        }
+        self.assertEqual(agent.rank_cf(score), ["2.2.2.2", "1.1.1.1"])
+
+
+class UpgradeTest(unittest.TestCase):
+    def test_upgrade_runs_outside_agent(self):
+        with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:
+            agent.upgrade("https://np.example.com")
+        cmd = s.call_args[0]
+        self.assertEqual(cmd[0], "systemd-run", "要脱离 agent 自己的进程组，否则重启 agent 时会把升级脚本一起杀掉")
+        self.assertIn("--update https://np.example.com", cmd[-1])
+        with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:
+            agent.upgrade("https://x.example.com;rm -rf /")
+        self.assertIn("'https://x.example.com;rm -rf /'", s.call_args[0][-1], "面板地址要加引号，不能被当成命令执行")
+
+
+if __name__ == "__main__":
+    unittest.main()
