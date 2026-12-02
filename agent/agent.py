@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.16.1"
+VERSION = "0.16.2"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -764,8 +764,9 @@ def do_optimize(panel, token, state):
         e = score.setdefault(ip, {"r": [], "l": []})
         e["r"] = (e["r"] + [sum(rel) / len(rel) if rel else 9])[-6:]
         e["l"] = (e["l"] + [sum(loss) / len(loss)])[-6:]
-        if ms:
-            e["ms"] = round(sum(ms) / len(ms))
+        if ms:   # 每批探针不同，单次延迟波动很大：保留最近 6 次，显示中位数
+            e["m"] = (e.get("m", []) + [round(sum(ms) / len(ms))])[-6:]
+            e["ms"] = sorted(e["m"])[len(e["m"]) // 2]
         e["at"] = now_
     save(STATE, state)
     best = rank_cf(score)
@@ -781,7 +782,8 @@ def do_optimize(panel, token, state):
 
 def rank_cf(score):
     ok = [ip for ip, v in score.items() if v.get("ms") and sum(v["l"]) / len(v["l"]) < 0.34]
-    return sorted(ok, key=lambda ip: sum(score[ip]["r"]) / len(score[ip]["r"]))
+    # 只测过一次的排在多次测量的后面（一次的结果可能是探针碰巧近）
+    return sorted(ok, key=lambda ip: (len(score[ip]["r"]) < 2, sum(score[ip]["r"]) / len(score[ip]["r"])))
 
 
 # ---------------- 优选候选池 ----------------

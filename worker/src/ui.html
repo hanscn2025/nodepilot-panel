@@ -854,7 +854,7 @@ function nodeOverview(s) {
       h("div", { class: "axis" }, h("span", {}, "最近 24 次"), h("span", {}, "现在"))),
     h("div", {}, h("div", { class: "lbl" }, "速度"),
       h("div", { class: "big" }, best ? [String(best.ms), h("small", {}, "ms")] : "—"),
-      h("div", { class: "mute sm" }, best ? "Cloudflare 优选最快 · 电信 / 联通 / 移动" : !s.cf_host ? "未设置 CDN 域名" : "测速中"),
+      h("div", { class: "mute sm" }, best ? "国内三网探针 · 近 6 次测速中位数" : !s.cf_host ? "未设置 CDN 域名" : "测速中"),
       h("div", { style: "margin-top:12px" }, ip.slice(0, 3).map((x) => h("div", { class: "li sm" }, h("span", { class: "k mono" }, x.ip), x.ms ? h("span", { class: "v mono " + msCls(x.ms) }, `${x.ms} ms`) : null)))),
     h("div", {}, h("div", { class: "lbl" }, "流量"),
       h("div", { class: "big" }, fmtBytes(s.today).split(" ")[0], h("small", {}, `${fmtBytes(s.today).split(" ")[1] || ""} 今日`)),

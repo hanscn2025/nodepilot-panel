@@ -178,6 +178,32 @@ class RankTest(unittest.TestCase):
         }
         self.assertEqual(agent.rank_cf(score), ["2.2.2.2", "1.1.1.1"])
 
+    def test_single_sample_ranked_after(self):
+        score = {"5.5.5.5": {"ms": 60, "r": [0.4], "l": [0]}, "1.1.1.1": {"ms": 150, "r": [0.9, 1.0], "l": [0, 0]}}
+        self.assertEqual(agent.rank_cf(score), ["1.1.1.1", "5.5.5.5"], "只测过一次的不能排到前面")
+
+    def test_ms_is_median_of_recent_batches(self):
+        """同一个 IP 每批测出 109/121/220/78 ms，显示的应是中位数而不是最后一次"""
+        state = {"cf_host": "x.example.com", "pool": ["9.9.9.9"], "cfscore": {}}
+        agent.GP_TOKEN, agent.GP_USE = "", ""
+        for avg in (109, 121, 220, 78):
+            def fake(method, url, data=None, headers=None, timeout=30, avg=avg):
+                if url == agent.GP_LIMITS:
+                    return 200, json.dumps({"rateLimit": {"measurements": {"create": {"remaining": 249}}}}).encode()
+                if method == "POST" and url == agent.GP:
+                    return 202, json.dumps({"id": "m-" + data["target"]}).encode()
+                if method == "GET":
+                    return 200, json.dumps({"status": "finished", "results": [{"probe": {"asn": 4134, "city": "x"},
+                        "result": {"status": "finished", "stats": {"avg": avg, "loss": 0}}}]}).encode()
+                return 200, b"{}"
+            with mock.patch.object(agent, "http", side_effect=fake), mock.patch.object(agent, "save"), mock.patch.object(agent.time, "sleep"), \
+                 mock.patch.object(agent, "OPT_NEW", 0), mock.patch.object(agent.random, "shuffle"):
+                state["cfscore"].setdefault("9.9.9.9", {"r": [], "l": [], "at": 0})
+                state["cfscore"]["9.9.9.9"]["at"] = agent.time.time()
+                agent.do_optimize("https://p", "t", state)
+        self.assertEqual(state["cfscore"]["9.9.9.9"]["m"], [109, 121, 220, 78])
+        self.assertEqual(state["cfscore"]["9.9.9.9"]["ms"], 121)
+
 
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
