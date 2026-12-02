@@ -193,8 +193,7 @@ const SCHEMA_V = "8";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
-  ["users", "blocked TEXT NOT NULL DEFAULT ''"], ["users", "land_only INTEGER NOT NULL DEFAULT 0"],
-  ["users", "cf_ips TEXT NOT NULL DEFAULT ''"],
+  ["users", "blocked TEXT NOT NULL DEFAULT ''"],
   ["servers", "up INTEGER NOT NULL DEFAULT 0"], ["servers", "down INTEGER NOT NULL DEFAULT 0"],
   ["servers", "alerts TEXT NOT NULL DEFAULT '{}'"], ["servers", "target_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "target_extra TEXT NOT NULL DEFAULT ''"],
@@ -321,7 +320,7 @@ async function state(env) {
   const servers = (await env.DB.prepare("SELECT * FROM servers ORDER BY id").all()).results;
   const routes = (await env.DB.prepare("SELECT * FROM routes ORDER BY id").all()).results;
   const ips = (await env.DB.prepare("SELECT * FROM cf_ips ORDER BY rank").all()).results;
-  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,land_only FROM users ORDER BY id").all()).results;
+  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked FROM users ORDER BY id").all()).results;
   const day = (await env.DB.prepare("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?").bind(today()).all()).results;
   for (const u of users) {
     u.today = day.filter((d) => d.user_id === u.id).reduce((a, d) => a + d.up + d.down, 0);
@@ -540,7 +539,7 @@ async function admin(req, env, url) {
         env.DB.prepare("UPDATE routes SET params=? WHERE id=?").bind(JSON.stringify(p), rt.id),
         env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
       ]);
-      await event(env, rt.server_id, "Shadowsocks 入站已重置密钥（客户端里的旧配置失效）");
+      await event(env, rt.server_id, "链式落地（Shadowsocks）已重置密钥，客户端里的旧配置失效");
     }
     const on = body.enabled == null ? rt.enabled : body.enabled ? 1 : 0;
     if (on !== rt.enabled) {
@@ -548,9 +547,9 @@ async function admin(req, env, url) {
         env.DB.prepare("UPDATE routes SET enabled=? WHERE id=?").bind(on, rt.id),
         env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
       ]);
-      const label = { reality: "VLESS Reality", hy2: "Hysteria2", cf: "VLESS XHTTP", cfws: "VLESS WebSocket", ss: "Shadowsocks 入站" }[rt.kind] || rt.kind;
+      const label = { reality: "直连线路（Reality）", hy2: "UDP 直连（Hysteria2）", cf: "CDN 线路（XHTTP）", cfws: "CDN 线路（WebSocket）", ss: "链式落地（Shadowsocks）" }[rt.kind] || rt.kind;
       if (rt.kind === "reality") await bumpVias(env, rt.server_id);
-      await event(env, rt.server_id, `${on ? "打开" : "关闭"}了 ${label} 线路`);
+      await event(env, rt.server_id, `${on ? "打开" : "关闭"}了${label}`);
     }
     return json({ ok: true });
   }
@@ -574,7 +573,6 @@ async function admin(req, env, url) {
       }
       if (body.expire_at != null) await env.DB.prepare("UPDATE users SET expire_at=? WHERE id=?").bind(Math.max(0, +body.expire_at || 0), id).run();
       if (body.reset_traffic) await env.DB.prepare("UPDATE users SET up=0, down=0 WHERE id=?").bind(id).run();
-      if (body.land_only != null) await env.DB.prepare("UPDATE users SET land_only=? WHERE id=?").bind(body.land_only ? 1 : 0, id).run();
       if (Array.isArray(body.lands)) {          // 这个用户能用哪些落地：改各落地的 user_ids
         const want = new Set(idList(body.lands));
         for (const l of (await env.DB.prepare("SELECT id, user_ids FROM landings").all()).results) {
@@ -841,8 +839,8 @@ async function agentHello(req, env, s) {
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
   if ((+b.applied_version || 0) !== cur.version || b.want_config) {
     const routes = (await env.DB.prepare("SELECT id, kind, port, params FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
-    const all = (await env.DB.prepare("SELECT id, name, uuid, land_only FROM users WHERE enabled=1 AND blocked=''").all()).results;
-    const users = all.filter((u) => !u.land_only).map(({ land_only, ...u }) => u);   // 只给落地的用户：原 UUID 不放行
+    const all = (await env.DB.prepare("SELECT id, name, uuid FROM users WHERE enabled=1 AND blocked=''").all()).results;
+    const users = [...all];
     const srv = await env.DB.prepare("SELECT cf_host, target_extra FROM servers WHERE id=?").bind(s.id).first();
     const lands = (await env.DB.prepare("SELECT id, host, port, user, pass, salt, user_ids FROM landings WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
     for (const l of lands) for (const u of all.filter((x) => landFor(l, x.id))) users.push({ id: u.id, name: u.name, uuid: await landUuid(u, l), lid: l.id });
@@ -1007,8 +1005,7 @@ async function nodeList(env, u) {
       const id = await landUuid(u, l);
       for (const n of entry) viaLand.push({ ...n, uuid: id, land: l.name, name: l.name });
     }
-    if (u.land_only) head.push(...viaLand);                    // 只给落地节点
-    else if (blocked) head.push(...viaRelay, ...viaCf, ...viaLand);   // IP 受限：中转 → CDN
+    if (blocked) head.push(...viaRelay, ...viaCf, ...viaLand);   // IP 受限：中转 → CDN
     else { head.push(...direct, ...viaRelay, ...viaLand); tail.push(...viaCf); }  // 正常：直连 → 中转 → 出口代理 → CDN
   }
   return [...head, ...tail];

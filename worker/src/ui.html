@@ -383,11 +383,11 @@ $("#loginForm").addEventListener("submit", async (e) => {
 const NODE_ST = { new: ["待安装", "idle"], ok: ["运行正常", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"] };
 const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], unknown: ["结果不确定", "idle"] };
 const PROTO = {
-  reality: ["VLESS Reality", "直连", "主力线路"],
-  hy2: ["Hysteria2", "直连 · UDP", "高峰期备用"],
-  cf: ["VLESS XHTTP", "CDN", "IP 受限时使用"],
-  cfws: ["VLESS WebSocket", "CDN", "IP 受限时使用（Clash / sing-box）"],
-  ss: ["Shadowsocks 入站", "链式落地", "给机场节点或中转机做链式代理用，不进订阅"],
+  reality: ["直连线路", "VLESS Reality", "主力线路，速度最快"],
+  hy2: ["UDP 直连", "Hysteria2", "部分网络更快，但更容易被识别"],
+  cf: ["CDN 线路", "XHTTP", "直连受限时自动使用"],
+  cfws: ["CDN 线路", "WebSocket", "直连受限时自动使用（Clash / sing-box）"],
+  ss: ["链式落地", "Shadowsocks", "给机场节点做链式代理用，不进订阅"],
 };
 const online = (s) => s.last_seen && S.now - s.last_seen < 120000;
 const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
@@ -518,7 +518,7 @@ function pageOverview() {
 /* 节点 */
 function pageNodes() {
   setHead(`${S.servers.length} 个节点`, btn("添加节点", addNode, "pri", "plus"));
-  if (!S.servers.length) return h("div", { class: "card empty" }, "还没有节点。添加后在 VPS 上运行安装命令即可接入。");
+  if (!S.servers.length) return h("div", { class: "card empty" }, "还没有节点。一个节点对应一台 VPS。");
   return h("div", { class: "stack" }, S.servers.map(nodeCard));
 }
 
@@ -531,7 +531,7 @@ function nodeCard(s) {
   const isNew = s.status === "new";
   const actn = (a, msg) => act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: a }); toast(msg); });
   const order = ["reality", "hy2", "cf", "cfws", "ss"];
-  const routes = [...s.routes].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  const routes = s.routes.filter((r) => PROTO[r.kind]).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   const row = (k, v, vcls) => h("div", { class: "li" }, h("span", { class: "k" }, k), h("span", { class: "v " + (vcls || "") }, v));
   let chk = "未检测", chkC = "";
   if (last) {
@@ -558,18 +558,18 @@ function nodeCard(s) {
         !!re?.enabled && ["Reality 目标站", () => targetDialog(s)],
         ["中转入口", () => relayDialog(s)],
         ["出口代理", () => landDialog(s)],
-        !!ss?.enabled && ["Shadowsocks 入站", () => ssDialog(s, ss)],
+        !!ss?.enabled && ["链式落地（Shadowsocks）", () => ssDialog(s, ss)],
         "-",
         ["重置接入令牌", () => confirmDlg("重置接入令牌", "旧令牌立即失效，需要在 VPS 上重新运行安装命令。", "重置", async () => { const d = await api("POST", `/api/servers/${s.id}/action`, { action: "reset_token" }); setTimeout(() => showInstall(d.token, true), 0); })],
-        ["删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？VPS 上的 agent 将停止同步，Xray 保留最后的配置。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); }), "danger"],
+        ["删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？VPS 上的线路会停在当前配置，不再自动维护。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); }), "danger"],
       ])),
     s.status === "ip_blocked" && h("div", { class: "banner bad" },
       h("span", { class: "sp" }, "IP 受限，订阅已自动切换到 CDN 线路。更换 IP 后会在 5 分钟内自动识别。"),
       btn("已更换 IP，立即识别", actn("refresh_ip", "已通知，约 1 分钟内识别新 IP"), "sm")),
     s.last_error && h("div", { class: "banner warn" }, s.last_error),
-    isNew ? h("div", { class: "card-b mute" }, "等待安装：在 VPS 上以 root 运行添加时给出的安装命令。丢失命令可在菜单里重置接入令牌。")
+    isNew ? h("div", { class: "card-b mute" }, "等待安装：在 VPS 上用 root 运行安装命令。命令丢了可以在右上角菜单里重置接入令牌。")
     : h("div", { class: "node-g" },
-        h("section", {}, h("div", { class: "sec-t" }, "接入协议"),
+        h("section", {}, h("div", { class: "sec-t" }, "线路"),
           routes.map((r) => { const [n, tag] = PROTO[r.kind] || [r.kind, ""];
             const noDomain = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host;
             return h("div", { class: "li", style: r.enabled && !noDomain ? "" : "opacity:.45" }, h("span", { class: "k" }, n, h("small", {}, tag)),
@@ -578,9 +578,9 @@ function nodeCard(s) {
         h("section", {}, h("div", { class: "sec-t" }, "运行状况"),
           row("封锁检测", chk, chkC),
           !!re?.enabled && h("div", { class: "li" }, h("span", { class: "k" }, "Reality 目标站"), h("span", { class: "v" }, re.params?.sni || "—", s.target_info?.current && !s.target_info.current.ok ? targetPill(s) : null)),
-          s.relays.map((r) => row("中转 · " + r.name, !r.enabled ? "已停用" : r.info.ok == null ? "检测中" : r.info.ok ? `${r.info.ms} ms` : (r.info.err || "不通"),
+          s.relays.map((r) => row("中转 · " + r.name, !r.enabled ? "已停用" : r.info.ok == null ? (online(s) ? "检测中" : "—") : r.info.ok ? `${r.info.ms} ms` : (r.info.err || "不通"),
             !r.enabled || r.info.ok == null ? "" : r.info.ok ? "c-ok" : "c-bad")),
-          s.landings.map((l) => row("出口 · " + l.name, !l.enabled ? "已停用" : l.info.ok == null ? "检测中" : l.info.ok ? `${l.info.ms} ms` : (l.info.err || "不可用"),
+          s.landings.map((l) => row("出口 · " + l.name, !l.enabled ? "已停用" : l.info.ok == null ? (online(s) ? "检测中" : "—") : l.info.ok ? `${l.info.ms} ms` : (l.info.err || "不可用"),
             !l.enabled || l.info.ok == null ? "" : l.info.ok ? msCls(l.info.ms) === "c-bad" ? "c-warn" : "c-ok" : "c-bad")),
           row("今日 / 累计流量", `${fmtBytes(s.today)} / ${fmtBytes(s.up + s.down)}`)),
         h("section", {}, h("div", { class: "sec-t" }, s.custom_ips ? "CF 优选 IP · 手动" : "CF 优选 IP"),
@@ -593,7 +593,7 @@ function nodeCard(s) {
 /* 中转入口 */
 function pageRelays() {
   const list = allRelays();
-  setHead("经中转节点或转发服务连到落地，适合国内直连线路差的节点", btn("添加中转入口", () => relayForm(S.servers.find((x) => x.status !== "new") || S.servers[0]), "pri", "plus"));
+  setHead(list.length ? `${list.length} 个中转入口` : "国内直连慢时，经中转连到节点", btn("添加中转入口", () => relayForm(S.servers.find((x) => x.status !== "new") || S.servers[0]), "pri", "plus"));
   if (!list.length) return h("div", { class: "card empty" }, "还没有中转入口",
     h("div", { class: "note" }, "可以用面板里的另一台节点做中转，也可以填第三方转发服务给的入口地址。"));
   return h("div", { class: "card tw" }, h("table", { class: "ut" },
@@ -664,7 +664,7 @@ function relayForm(landing, r) {
 /* 出口代理 */
 function pageExits() {
   const list = S.servers.flatMap((s) => s.landings.map((l) => ({ s, l })));
-  setHead("经节点转发，从第三方 SOCKS5 出口访问网络", S.servers.length ? btn("添加出口代理", () => landDialog(S.servers[0]), "pri", "plus") : null);
+  setHead(allLands().length ? `${allLands().length} 个出口代理` : "让用户从第三方 IP（如住宅 IP）出去", S.servers.length ? btn("添加出口代理", () => landDialog(S.servers[0]), "pri", "plus") : null);
   if (!list.length) return h("div", { class: "card empty" }, "还没有出口代理");
   return h("div", { class: "card tw" }, h("table", { class: "ut" },
     h("thead", {}, h("tr", {}, h("th", {}, "名称"), h("th", {}, "状态"), h("th", { class: "hide-m" }, "出口 IP"), h("th", { class: "hide-t" }, "经由节点"), h("th", { class: "hide-m" }, "分配给"), h("th", {}))),
@@ -694,11 +694,11 @@ function showInstall(token, reset) {
 
 function editServer(s) {
   const name = h("input", { value: s.name }), cfh = h("input", { value: s.cf_host || "", placeholder: "n1.example.com" });
-  const toggles = s.routes.map((r) => { const [c, row] = cb(!!r.enabled, h("span", {}, PROTO[r.kind]?.[0] || r.kind, h("span", { class: "mute sm" }, "  " + (PROTO[r.kind]?.[2] || "")))); c._route = r; return [c, row]; });
+  const toggles = s.routes.filter((r) => PROTO[r.kind]).map((r) => { const [c, row] = cb(!!r.enabled, h("span", {}, PROTO[r.kind][0], h("span", { class: "mute sm" }, `  ${PROTO[r.kind][1]} · ${PROTO[r.kind][2]}`))); c._route = r; return [c, row]; });
   const ips = h("textarea", { rows: 4, placeholder: "留空则使用自动优选结果" }, s.custom_ips.split(/\s+/).join("\n"));
   dialog("节点设置", h("div", {},
     field("节点名称", name), field("CDN 域名", cfh),
-    h("div", { class: "field" }, h("span", {}, "接入协议"), toggles.map((x) => x[1])),
+    h("div", { class: "field" }, h("span", {}, "线路"), toggles.map((x) => x[1])),
     field("手动 CF 优选 IP", ips, "每行一个，最多 20 个；填写后替代自动优选")),
     [["取消"], ["保存", async () => {
       await api("PATCH", `/api/servers/${s.id}`, { name: name.value, cf_host: cfh.value, custom_ips: ips.value });
@@ -714,7 +714,7 @@ function ssDialog(s, ss) {
     `  password: "${p.key}"`, `  udp: true`, `  dialer-proxy: 机场节点名   # 换成机场节点名`].join("\n");
   const kv = (k, v) => [h("span", { class: "k" }, k), h("span", { class: "mono", style: "word-break:break-all" }, v), h("button", { class: "btn icon sm ghost", "aria-label": "复制", onclick: () => copy(v) }, ic("copy"))];
   const qr = h("div", { class: "qr" });
-  dialog("Shadowsocks 入站", h("div", {},
+  dialog("链式落地 · Shadowsocks", h("div", {},
     h("p", { class: "mute sm", style: "margin:14px 0 0" }, "在客户端里把它设为机场节点的下一跳（链式代理），出口就是本节点的 IP。"),
     h("div", { class: "kvl" }, kv("地址", ip), kv("端口", String(ss.port)), kv("加密方式", p.method), kv("密钥", p.key), kv("链接", link)),
     h("div", { class: "sec-t", style: "margin-top:18px" }, "Clash Meta / mihomo"),
@@ -739,7 +739,7 @@ function landDialog(s) {
     btn(l.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/landings/${l.id}`, { enabled: !l.enabled }); await refresh(); reopen(); }), "sm"),
     btn("删除", act(async () => { if (!confirm(`删除出口代理「${l.name}」？`)) return; await api("DELETE", `/api/landings/${l.id}`); await refresh(); reopen(); }), "sm danger")));
   dialog(`出口代理 · ${s.name}`, h("div", {},
-    h("p", { class: "mute sm", style: "margin:14px 0 0" }, "流量经本节点转发，从第三方 SOCKS5 出口访问网络。分配的用户订阅中会增加对应节点。"),
+    h("p", { class: "mute sm", style: "margin:14px 0 0" }, "用户连这个节点，再从第三方 SOCKS5（如住宅 IP）出去。分配到的用户订阅里会多一个节点。"),
     list.length ? h("div", { style: "margin-top:6px" }, list) : h("div", { class: "empty", style: "padding:20px" }, "暂无出口代理"),
     h("div", { class: "sec-t", style: "margin-top:18px" }, "添加出口代理"),
     field("名称", name), field("SOCKS5 地址", link),
@@ -794,7 +794,7 @@ function userRow(u) {
       u.quota ? h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${pct}%` })) : h("div", { class: "mute sm" }, `今日 ${fmtBytes(u.today)}`)),
     h("td", { class: "hide-m nowrap" }, u.expire_at ? h("div", {}, fmtDate(u.expire_at), h("div", { class: "sm", style: `color:var(${days <= 0 ? "--bad" : days <= 7 ? "--warn" : "--mute"})` }, days <= 0 ? "已过期" : `剩余 ${days} 天`)) : h("span", { class: "mute" }, "长期")),
     h("td", { class: "hide-t" }, (() => { const rs = allRelays().filter((r) => !r.all_users && r.user_ids.includes(u.id));
-      return lands.length || rs.length ? h("div", { class: "nowrap" }, rs.map((r) => h("div", { class: "sm" }, "中转 · " + r.name)), lands.map((l) => h("div", { class: "sm" }, "出口 · " + l.name)), u.land_only ? h("div", { class: "mute sm" }, "仅出口代理") : null) : h("span", { class: "mute" }, "—"); })()),
+      return lands.length || rs.length ? h("div", { class: "nowrap" }, rs.map((r) => h("div", { class: "sm" }, "中转 · " + r.name)), lands.map((l) => h("div", { class: "sm" }, "出口 · " + l.name))) : h("span", { class: "mute" }, "—"); })()),
     h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap;gap:4px" },
       h("button", { class: "btn icon sm", "aria-label": "复制订阅链接", title: "复制订阅链接", onclick: () => copy(subUrl(u)) }, ic("copy")),
       h("button", { class: "btn icon sm", "aria-label": "二维码", title: "二维码", onclick: () => showQr(u) }, ic("qr")))),
@@ -825,7 +825,6 @@ function editUser(u) {
   const name = h("input", { value: u.name });
   const lands = allLands().map((l) => [l.id, ...cb(l.user_ids.includes(u.id), l.label)]);
   const rels = allRelays().filter((r) => !r.all_users).map((r) => [r.id, ...cb(r.user_ids.includes(u.id), `${r.landing.name}-${r.name}`)]);
-  const [only, onlyRow] = cb(!!u.land_only, "仅提供出口代理节点");
   const quota = h("input", { type: "number", min: 0, step: 1, value: u.quota ? Math.round(u.quota / 1024 ** 3) : "", placeholder: "不限" });
   const exp = h("input", { type: "date", value: u.expire_at ? new Date(u.expire_at + 8 * 3600e3).toISOString().slice(0, 10) : "" });
   const [reset, resetRow] = cb(false, `清零已用流量（当前 ${fmtBytes(u.up + u.down)}）`);
@@ -835,12 +834,12 @@ function editUser(u) {
       h("div", { class: "sp" }, field("流量限额（GB）", quota, "留空表示不限")),
       h("div", { class: "sp" }, field("到期日", exp, "当天 24:00 到期，留空表示长期"))),
     resetRow,
-    rels.length ? h("div", { class: "field" }, h("span", {}, "中转入口（指定用户的）"), rels.map((x) => x[2])) : null,
-    lands.length ? h("div", { class: "field" }, h("span", {}, "出口代理"), lands.map((x) => x[2]), onlyRow) : null),
+    rels.length ? h("div", { class: "field" }, h("span", {}, "中转入口"), rels.map((x) => x[2])) : null,
+    lands.length ? h("div", { class: "field" }, h("span", {}, "出口代理"), lands.map((x) => x[2])) : null),
     [["取消"], ["保存", async () => {
       const e = exp.value ? new Date(exp.value + "T23:59:59+08:00").getTime() : 0;
       await api("PATCH", `/api/users/${u.id}`, { name: name.value, quota_gb: +quota.value || 0, expire_at: e, reset_traffic: reset.checked,
-        ...(lands.length ? { lands: lands.filter((x) => x[1].checked).map((x) => x[0]), land_only: only.checked } : {}),
+        ...(lands.length ? { lands: lands.filter((x) => x[1].checked).map((x) => x[0]) } : {}),
         ...(rels.length ? { relays: rels.filter((x) => x[1].checked).map((x) => x[0]) } : {}) });
       await refresh(); toast("已保存");
     }, "pri"]]);

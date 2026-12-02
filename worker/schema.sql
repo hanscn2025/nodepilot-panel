@@ -50,9 +50,7 @@ CREATE TABLE IF NOT EXISTS users (
   down INTEGER NOT NULL DEFAULT 0,
   quota INTEGER NOT NULL DEFAULT 0,      -- 字节，0 = 不限
   expire_at INTEGER NOT NULL DEFAULT 0,  -- 毫秒时间戳，0 = 不限
-  blocked TEXT NOT NULL DEFAULT '',      -- '' / quota / expired
-  land_only INTEGER NOT NULL DEFAULT 0,  -- 1 = 只给落地节点
-  cf_ips TEXT NOT NULL DEFAULT ''        -- 浏览器优选结果 JSON {ips:[{ip,ms}], at, colo}
+  blocked TEXT NOT NULL DEFAULT ''       -- '' / quota / expired
 );
 
 CREATE TABLE IF NOT EXISTS checks (
