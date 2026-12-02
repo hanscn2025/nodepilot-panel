@@ -450,7 +450,7 @@ function renderNav() {
   $("#tabs").replaceChildren(...Object.entries(PAGES).map(([k, p]) => navBtn(k, p)));
   const f = $(".aside-foot"); f.querySelector(".nav[data-k]")?.remove();
   const sb = navBtn("settings", FOOT.settings); sb.dataset.k = "settings"; f.prepend(sb);
-  const v = S.servers.find((x) => x.agent_version)?.agent_version; $("#ver").textContent = v ? "v" + v.split(".").slice(0, 2).join(".") : "";
+  $("#ver").textContent = "v" + S.ver.panel;
 }
 function go(k) {
   PAGE = k; try { localStorage.setItem("np.page", k); } catch (e) {}
@@ -929,6 +929,7 @@ function pageSettings() {
   if (!SET_TABS[SET_TAB]) SET_TAB = "security";
   const pick = (k) => { SET_TAB = k; try { localStorage.setItem("np.settab", k); } catch (e) {} render(true); };
   const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance, update: setUpdate }[SET_TAB]();
+  setTimeout(() => document.querySelector(".tab.on")?.scrollIntoView({ inline: "nearest", block: "nearest" }), 0);   // 窄屏时当前分类可能在标签栏外
   return h("div", {},
     h("nav", { class: "tabs", "aria-label": "设置分类" }, Object.entries(SET_TABS).map(([k, [t, i]]) =>
       h("button", { class: "tab" + (k === SET_TAB ? " on" : ""), onclick: () => pick(k) }, ic(i), t))),
