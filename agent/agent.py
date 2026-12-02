@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, io, json, os, platform, random, re, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -22,6 +22,7 @@ HY_CERT, HY_KEY = f"{STATE_DIR}/hy2.crt", f"{STATE_DIR}/hy2.key"
 API_PORT = 10885                      # xray 统计接口，只监听 127.0.0.1
 TRAFFIC_EVERY = 60
 XRAY_UNIT = "nodepilot-xray"
+XRAY_USER = "np-xray"           # xray 用这个低权限用户运行（install.sh 创建），只能读它需要的配置和证书
 UA = f"nodepilot-agent/{VERSION}"
 
 HELLO_EVERY = 30
@@ -275,6 +276,16 @@ def check_targets(state, force_host=None):
     return changed
 
 
+def for_xray(path):
+    """让 xray 的运行用户能读：属组 np-xray、权限 640。老安装没有这个用户时保持 600"""
+    try:
+        import grp
+        os.chown(path, 0, grp.getgrnam(XRAY_USER).gr_gid)
+        os.chmod(path, 0o640)
+    except (KeyError, OSError):
+        pass
+
+
 def ensure_cert():
     if os.path.exists(CERT) and os.path.exists(KEY):
         return
@@ -282,6 +293,7 @@ def ensure_cert():
     sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
        "-days", "3650", "-subj", "/CN=nodepilot", "-keyout", KEY, "-out", CERT, check=True)
     os.chmod(KEY, 0o600)
+    for_xray(KEY)
 
 
 def ensure_hy2_cert(sni):
@@ -291,6 +303,7 @@ def ensure_hy2_cert(sni):
            "-days", "3650", "-subj", f"/CN={sni}", "-addext", f"subjectAltName=DNS:{sni}",
            "-keyout", HY_KEY, "-out", HY_CERT, check=True)
         os.chmod(HY_KEY, 0o600)
+        for_xray(HY_KEY)
     der = ssl.PEM_cert_to_DER_cert(open(HY_CERT).read())
     h = hashlib.sha256(der).hexdigest().upper()
     return ":".join(h[i:i + 2] for i in range(0, 64, 2))
@@ -402,6 +415,7 @@ def apply(cfg, state):
     state["target_extra"] = [h for h in cfg.get("target_extra", []) if re.fullmatch(r"[a-z0-9.-]{4,100}", h)]
     conf = build(cfg, state)
     save(XRAY_CONF_NEW, conf, 0o600)
+    for_xray(XRAY_CONF_NEW)
     t = sh(XRAY, "run", "-test", "-c", XRAY_CONF_NEW)
     if t.returncode:
         raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])

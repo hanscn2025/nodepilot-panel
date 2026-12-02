@@ -30,7 +30,13 @@ PANEL="${PANEL%/}"
 [[ "$PANEL" == https://* ]] || { echo "面板地址不对：$PANEL"; exit 1; }
 
 mkdir -p /opt/nodepilot /etc/nodepilot /var/lib/nodepilot
-chmod 700 /etc/nodepilot /var/lib/nodepilot
+chmod 700 /etc/nodepilot
+# xray 不用 root 跑：单独的系统用户，只能读状态目录里的 xray 配置和证书（agent 的令牌在 /etc/nodepilot，读不到）
+id np-xray >/dev/null 2>&1 || useradd --system --no-create-home --shell "$(command -v nologin || echo /bin/false)" np-xray
+chown root:np-xray /var/lib/nodepilot && chmod 750 /var/lib/nodepilot
+for f in xray.json cf.key hy2.key; do
+  [[ -f /var/lib/nodepilot/$f ]] && chown root:np-xray /var/lib/nodepilot/$f && chmod 640 /var/lib/nodepilot/$f
+done
 curl -fsSL "$PANEL/agent.py" -o /opt/nodepilot/agent.py.new
 python3 -m py_compile /opt/nodepilot/agent.py.new
 mv /opt/nodepilot/agent.py.new /opt/nodepilot/agent.py
@@ -46,6 +52,14 @@ Description=NodePilot xray
 After=network-online.target
 [Service]
 ExecStart=/opt/nodepilot/np-xray run -c /var/lib/nodepilot/xray.json
+User=np-xray
+Group=np-xray
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
@@ -68,6 +82,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable nodepilot-xray >/dev/null 2>&1 || true
+systemctl is-active --quiet nodepilot-xray && systemctl restart nodepilot-xray
 systemctl enable --now nodepilot-agent >/dev/null
 systemctl restart nodepilot-agent
 echo "NodePilot agent 已安装并启动。查看日志：journalctl -u nodepilot-agent -f"
