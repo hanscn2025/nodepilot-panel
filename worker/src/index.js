@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.25.0";
+const PANEL_VERSION = "0.26.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -512,7 +512,7 @@ async function exportBackup(env) {
   const tables = {};
   for (const t of BACKUP_TABLES) {
     let rows = (await env.DB.prepare(`SELECT * FROM ${t}`).all()).results;
-    if (t === "settings") rows = rows.filter((r) => !BACKUP_SKIP.has(r.k));
+    if (t === "settings") rows = rows.filter((r) => !BACKUP_SKIP.has(r.k) && !r.k.startsWith("diag:"));
     tables[t] = rows;
   }
   return { app: "nodepilot", version: PANEL_VERSION, schema: SCHEMA_V, at: now(), tables };
@@ -594,6 +594,7 @@ async function admin(req, env, url) {
       return json({ ok: true });
     }
   }
+  if ((r = p.match(/^\/api\/servers\/(\d+)\/diag$/)) && m === "GET") return json(JSON.parse((await setting(env, `diag:${+r[1]}`)) || "{}"));
   if ((r = p.match(/^\/api\/servers\/(\d+)\/action$/)) && m === "POST") {
     const id = +r[1];
     const s = await env.DB.prepare("SELECT * FROM servers WHERE id=?").bind(id).first();
@@ -633,6 +634,12 @@ async function admin(req, env, url) {
       await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
       await event(env, id, { restart_xray: "重启 Xray 内核", stop_xray: "停止 Xray 内核", start_xray: "启动 Xray 内核" }[a] || `切换 Xray 内核：${s.xray_version || "未知"} → ${ver}`);
       return json({ ok: true });
+    }
+    if (a === "diag") {   // 让节点上传最近的日志和当前 Xray 配置
+      if (!s.agent_version || verLt(s.agent_version, "0.21.0")) return bad("先把这个节点的 Agent 升级到 0.21.0 以上");
+      const acts = new Set(JSON.parse(s.actions)); acts.add("diag");
+      await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
+      return json({ ok: true, at: now() });
     }
     if (a === "upgrade_xray") {
       if (!s.agent_version || verLt(s.agent_version, "0.18.0")) return bad("先把这个节点的 Agent 升级到 0.18.0 以上");
@@ -1175,6 +1182,18 @@ function portVerdict(x) {
   return "ok";
 }
 
+// 长轮询：最多等 25 秒，期间面板给这个节点下了新指令或改了配置就立刻返回，agent 收到后马上发心跳
+async function agentWait(env, s) {
+  const v0 = s.version;
+  for (let i = 0; i < 12; i++) {
+    const r = await env.DB.prepare("SELECT actions, version FROM servers WHERE id=?").bind(s.id).first();
+    if (!r) break;
+    if (r.actions !== "[]" || r.version !== v0) return json({ wake: true });
+    await new Promise((ok) => setTimeout(ok, 2000));
+  }
+  return json({ wake: false });
+}
+
 async function agentCheck(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const res = (Array.isArray(b.results) ? b.results : []).slice(0, 10).map((x) => ({
@@ -1523,6 +1542,13 @@ export default {
         if (p === "/api/agent/check") return agentCheck(req, env, s);
         if (p === "/api/agent/cfips") return agentCfIps(req, env, s);
         if (p === "/api/agent/traffic") return agentTraffic(req, env, s);
+        if (p === "/api/agent/wait") return agentWait(env, s);
+        if (p === "/api/agent/diag") {
+          const b = await req.json().catch(() => ({}));
+          const cut = (x, n) => String(x || "").slice(-n);
+          await setSetting(env, `diag:${s.id}`, JSON.stringify({ at: now(), xray: cut(b.xray, 30000), agent: cut(b.agent, 30000), config: cut(b.config, 40000) }));
+          return json({ ok: true });
+        }
         return bad("not found", 404);
       }
 

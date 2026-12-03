@@ -274,6 +274,23 @@ test("发版检查：面板版本号和更新日志第一条一致，状态里�
   await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6", xray_running: true, xray_stopped: false });
 });
 
+test("长轮询和日志：有新指令时 wait 立刻返回；节点上传的日志可以读到，且不进备份", async () => {
+  const t0 = Date.now();
+  const p = call("POST", "/api/agent/wait", {}, { auth: false, agent: srvToken });
+  await new Promise((ok) => setTimeout(ok, 500));
+  assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "diag" })).status, 200);
+  const w = await p;
+  assert.equal(w.data.wake, true);
+  assert.ok(Date.now() - t0 < 8000, "下指令后几秒内唤醒 agent，不用等心跳");
+  await call("POST", "/api/agent/diag", { xray: "xray-log-line", agent: "agent-log-line", config: "{\"log\":{}}" }, { auth: false, agent: srvToken });
+  const d = (await api("GET", `/api/servers/${srvId}/diag`)).data;
+  assert.equal(d.xray, "xray-log-line");
+  assert.ok(d.at > 0);
+  const bk = (await api("GET", "/api/backup")).data;
+  assert.ok(!JSON.stringify(bk).includes("xray-log-line"), "日志不进备份");
+  await hello(srvToken, { applied_version: (await state()).servers[0].version });   // 清掉 diag 指令
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");

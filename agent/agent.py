@@ -7,9 +7,9 @@ agent 不执行面板发来的任意命令。
 配置：/etc/nodepilot/agent.json  {"panel": "https://np.example.com", "token": "..."}
 运行：systemd 服务 nodepilot-agent（install.sh 会装好）
 """
-import concurrent.futures, hashlib, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
+import concurrent.futures, hashlib, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -931,6 +931,46 @@ def build_pool(panel, token, state):
 
 
 # ---------------- 主循环 ----------------
+WAKE = threading.Event()      # 面板有新指令时由长轮询线程唤醒主循环，不用等满一次心跳
+
+
+def waiter(panel, token):
+    """长轮询：面板有新指令（或配置版本变了）就立刻返回，唤醒主循环。老面板没有这个接口时退回到只靠心跳"""
+    while True:
+        st, b = http("POST", panel + "/api/agent/wait", {}, {"authorization": "Bearer " + token}, timeout=45)
+        if st == 200:
+            try:
+                if json.loads(b).get("wake"):
+                    WAKE.set()
+            except Exception:
+                time.sleep(5)
+        else:
+            time.sleep(300 if st == 404 else 15)
+
+
+def mask_conf(conf):
+    """配置给面板查看前把密钥打码：Reality 私钥、Shadowsocks 密码、用户 UUID 只留前 8 位"""
+    def walk(x):
+        if isinstance(x, dict):
+            return {k: (v[:8] + "…" if isinstance(v, str) and k in ("privateKey", "password", "id", "pass") and len(v) > 8 else walk(v)) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return x
+    return walk(conf)
+
+
+def upload_diag(panel, token):
+    """把最近的 Xray 日志、Agent 日志和当前 Xray 配置（已打码）传给面板"""
+    j = lambda unit, n: sh("journalctl", "-u", unit, "-n", str(n), "--no-pager", "-o", "short-iso").stdout[-30000:]
+    try:
+        conf = json.dumps(mask_conf(load(XRAY_CONF, {})), ensure_ascii=False, indent=2)[-40000:]
+    except Exception as e:
+        conf = f"读取失败：{e}"
+    st, _ = http("POST", panel + "/api/agent/diag", {"xray": j(XRAY_UNIT, 150), "agent": j("nodepilot-agent", 100), "config": conf},
+                 {"authorization": "Bearer " + token})
+    log("已上传日志和配置" if st == 200 else f"上传日志失败 {st}")
+
+
 def main():
     global GP_TOKEN
     conf = load(CONF, None)
@@ -953,6 +993,7 @@ def main():
     next_land = time.time() + 20
     next_scan = 0 if not state.get("targets", {}).get("candidates") else time.time() + SCAN_EVERY
     log(f"NodePilot agent {VERSION} 启动，面板 {panel}")
+    threading.Thread(target=waiter, args=(panel, token), daemon=True).start()
 
     while True:
         try:
@@ -1008,6 +1049,8 @@ def main():
             if "upgrade" in acts:
                 upgrade(panel)
             err = xray_control(acts, state, err)
+            if "diag" in acts:
+                upload_diag(panel, token)
             if "refresh_ip" in acts:
                 ip_at = 0                                   # 下一轮立刻重新获取公网 IP
             force = next((a[7:] for a in acts if isinstance(a, str) and a.startswith("target:")), None)
@@ -1036,7 +1079,8 @@ def main():
         except Exception as e:
             err = str(e)[:300]
             log("出错：", err)
-        time.sleep(HELLO_EVERY)
+        WAKE.wait(HELLO_EVERY)
+        WAKE.clear()
 
 
 if __name__ == "__main__":

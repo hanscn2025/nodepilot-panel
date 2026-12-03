@@ -313,6 +313,18 @@ class XrayControlTest(unittest.TestCase):
         self.assertEqual(err, "旧错误")
 
 
+class DiagTest(unittest.TestCase):
+    def test_mask_conf(self):
+        c = {"inbounds": [{"settings": {"clients": [{"id": "11111111-2222-3333", "email": "u1"}], "password": "AAAAAAAAAAAAAAAA"},
+                           "streamSettings": {"realitySettings": {"privateKey": "PRIVATEKEYVALUE123", "shortIds": ["ab"]}}}]}
+        m = agent.mask_conf(c)
+        self.assertEqual(m["inbounds"][0]["settings"]["clients"][0]["id"], "11111111…")
+        self.assertEqual(m["inbounds"][0]["settings"]["password"], "AAAAAAAA…")
+        self.assertEqual(m["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"], "PRIVATEK…")
+        self.assertEqual(m["inbounds"][0]["settings"]["clients"][0]["email"], "u1", "不是密钥的字段不动")
+        self.assertNotIn("PRIVATEKEYVALUE123", json.dumps(m))
+
+
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
         with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:
