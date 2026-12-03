@@ -369,6 +369,11 @@ select{appearance:auto}
 @media (max-width:760px){#pageBar{padding:12px 16px 0}.stat.res .rchart{width:calc(100% + 28px);margin:6px -14px 0}}
 .ucell{display:flex;align-items:center;gap:8px;min-width:110px}.ucell .mono{width:34px;text-align:right}.ucell .meter{flex:1;height:6px;display:block}
 .stat.res .mm:empty{display:none}
+.nswb{display:inline-flex;align-items:center;gap:6px;border:0;background:none;padding:2px 6px 2px 0;margin:0;font:inherit;font-size:20px;font-weight:600;color:var(--strong);cursor:pointer;border-radius:6px}
+.nswb:hover{background:var(--hover)}.nswb svg{width:18px;height:18px;color:var(--mute)}
+.mtop .menu-l.nsw{left:0;right:auto;min-width:280px;font-weight:400}
+.att-more{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:40px;border:0;border-top:1px solid var(--line2);background:none;color:var(--mute);font:inherit;font-size:13px;cursor:pointer;border-radius:0 0 8px 8px}
+.att-more:hover{color:var(--strong);background:var(--hover)}.att-more svg{width:14px;height:14px}
 </style>
 </head>
 <body>
@@ -466,7 +471,7 @@ function parseHash() {
 }
 const href = (pg, id, q) => "#/" + pg + (id != null ? "/" + encodeURIComponent(id) : "") + (q && Object.keys(q).length ? "?" + new URLSearchParams(q) : "");
 const lnk = (url, ...kids) => h("a", { class: "lk", href: url, onclick: (e) => e.stopPropagation() }, kids);
-const nodeLink = (s) => s ? lnk(href("nodes", s.id), s.name) : "—";
+const nodeLink = (s) => s ? lnk(nodeHref(s.id), s.name) : "—";
 
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("on"), 2600); }
 async function api(method, path, body) {
@@ -623,7 +628,8 @@ const PAGES = {
   settings: { t: "设置", icon: "gear", render: pageSettings },
 };
 const ALL = PAGES;
-const nodeHref = (id, tab) => `#/nodes/${id}${tab ? "/" + tab : ""}`;
+// 节点仪表盘就是概览页：#/overview/<节点>/<标签>
+const nodeHref = (id, tab) => `#/overview/${id}${tab ? "/" + tab : ""}`;
 const userHref = (id) => `#/users/${id}`;
 const goHash = (u) => { if (location.hash === u) render(true); else location.hash = u; };
 
@@ -833,63 +839,24 @@ function stat(url, icon, label, value, sub, foot) {
 }
 const segbar = (items) => h("div", { class: "segbar" }, items.map(([c, t]) => h("i", { class: c, title: t })));
 
-// 所有在线节点的资源样本按时间对齐求和（从最新往前对齐），用于概览的实时网速和连接数
-function sumHist(idx) {
-  const hs = S.servers.filter(online).map((s) => s.metrics?.hist || []).filter((x) => x.length);
-  const n = Math.max(0, ...hs.map((x) => x.length));
-  return Array.from({ length: n }, (_, i) => hs.reduce((a, x) => a + (x[x.length - n + i]?.[idx] || 0), 0));
-}
-// 概览顶部控制栏：整体状态在左，常用操作在右
-function overviewBar(att) {
-  const on = S.servers.filter(online).length, bad = att.filter((x) => x.sev === "bad").length;
-  const st = !S.servers.length ? ["还没有节点", "idle"] : bad ? [`${bad} 项故障`, "bad"] : att.length ? [`${att.length} 项需要处理`, "warn"] : ["服务正常", "ok"];
-  const tb = (label, icon, fn, cls) => h("button", { class: "tbtn " + (cls || ""), onclick: fn }, ic(icon), label);
-  return h("div", { class: "xbar" },
-    h("a", { class: "xstat " + st[1], href: att.length ? "#att" : href("nodes") }, h("span", { class: "dot " + st[1] }), st[0], h("span", { class: "mono" }, `${on}/${S.servers.length} 节点在线`)),
-    h("span", { class: "mono faint sm" }, `NodePilot v${S.ver.panel}`),
-    S.ver.latest && verLt(S.ver.panel, S.ver.latest) ? h("a", { class: "tag org", href: href("settings", "update") }, `可更新到 v${S.ver.latest}`) : null,
-    h("span", { class: "sp" }),
-    tb("添加节点", "plus", addNode, "out"), tb("新建用户", "users", addUser),
-    h("span", { class: "vsep" }),
-    tb("活动", "activity", () => go("logs")), tb("更新", "up", () => go("settings", "update")));
-}
+// 概览 = 节点仪表盘：打开面板直接看到 VPS 的资源、Xray 控制和检测结果；多台节点在标题处切换，记住上次看的节点
 function pageOverview() {
-  const att = attention(), guide = onboarding();
-  const on = S.servers.filter(online).length, act1 = S.users.filter((u) => userState(u)[1] === "ok").length;
-  const today = S.servers.reduce((a, s) => a + (s.today || 0), 0), month = S.servers.reduce((a, s) => a + (s.month || 0), 0), yest = trendDays(2)[0].bytes;
-  const soon = S.users.filter((u) => u.enabled && daysLeft(u) != null && daysLeft(u) > 0 && daysLeft(u) <= 7).length;
-  $("#pageBar").replaceChildren(overviewBar(att));
-  setHead("");
-  const pct = yest ? Math.round((today - yest) / yest * 100) : null;
-  const unit = (str) => { const [n, u] = str.split(" "); return [n, u ? h("small", {}, u) : null]; };
-  const days = trendDays(14).map((x) => x.bytes), rx = sumHist(5), tx = sumHist(6), tcp = sumHist(7);
-  const mm = (l, r) => h("div", { class: "mm" }, h("span", {}, l), h("span", {}, r));
-  // 资源卡风格：图标 + 标签 / 大数字 / 一行说明 / 小字左右两项 / 底部曲线或状态条
-  const rc = (url, icon, label, value, sub, m, foot) => h("a", { class: "stat res", href: url }, h("div", { class: "l" }, h("span", { class: "ic" }, ic(icon)), label), h("div", { class: "v" }, value), h("div", { class: "d" }, sub), m, foot);
-  const bar = (items) => h("div", { class: "segbar", style: "margin:12px 0 16px" }, items.map(([c, t]) => h("i", { class: c, title: t })));
-  return h("div", { class: "stack" },
-    guide,
-    h("div", { class: "stats" },
-      rc(href("nodes"), "server", "在线节点", [String(on), h("small", {}, `/ ${S.servers.length}`)],
-        !S.servers.length ? "还没有节点" : on === S.servers.length ? "全部在线" : h("span", { class: "c-bad" }, `${S.servers.length - on} 个离线`),
-        mm(`运行正常 ${S.servers.filter((x) => nodeSt(x)[1] === "ok").length}`, `异常 ${S.servers.filter((x) => x.status !== "new" && nodeSt(x)[1] !== "ok").length}`),
-        bar(S.servers.map((x) => [nodeSt(x)[1], `${x.name} ${nodeSt(x)[0]}`]))),
-      rc(href("users"), "users", "有效用户", [String(act1), h("small", {}, `/ ${S.users.length}`)], soon ? h("span", { class: "c-warn" }, `${soon} 个 7 天内到期`) : "无即将到期",
-        mm(`已暂停 ${S.users.filter((u) => u.enabled && u.blocked).length}`, `已停用 ${S.users.filter((u) => !u.enabled).length}`),
-        bar(S.users.map((u) => [userState(u)[1], `${u.name} ${userState(u)[0]}`]))),
-      rc(href("users"), "traffic", "今日流量", unit(fmtBytes(today)),
-        pct == null ? `本月 ${fmtBytes(month)}` : h("span", {}, h("span", { class: pct >= 0 ? "c-ok" : "c-bad" }, `${pct >= 0 ? "↑" : "↓"} ${Math.abs(pct)}%`), ` 较昨日 · 本月 ${fmtBytes(month)}`),
-        mm(`14 天日均 ${fmtBytes(days.reduce((a, x) => a + x, 0) / 14)}`, `峰值 ${fmtBytes(Math.max(...days))}`), lineSvg(days, null, 46)),
-      rc(href("nodes"), "activity", "实时网速", rx.length ? unit(fmtRate(rx.at(-1) + tx.at(-1))) : "—",
-        rx.length ? `↓ ${fmtRate(rx.at(-1))} · ↑ ${fmtRate(tx.at(-1))} · 连接 ${tcp.at(-1)}` : "节点 Agent 升级到 0.22.0 后显示",
-        mm(rx.length ? `近 15 分钟峰值 ${fmtRate(Math.max(...rx.map((x, i) => x + tx[i])))}` : "", `${S.servers.filter((x) => online(x) && x.metrics?.hist?.length).length} 个节点`),
-        lineSvg(rx.length ? rx.map((x, i) => x + tx[i]) : [0], null, 46))),
-    h("div", { class: "cols21" }, trendCard(),
-      h("div", { class: "card", id: "att" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), att.length ? h("span", { class: "pill warn" }, String(att.length)) : null), attentionList(att))),
-    S.servers.length ? h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "节点状态"), h("span", { class: "mute sm" }, "资源每 10 秒采样 · 直连测试每小时一次"), h("span", { class: "sp" }), h("a", { class: "btn ghost sm", href: href("nodes") }, "全部节点")), nodeTable("ov")) : null,
-    h("div", { class: "cols2" },
-      card("用户用量", h("a", { class: "btn ghost sm", href: href("users") }, "全部用户"), usageList()),
-      card("最近活动", h("a", { class: "btn ghost sm", href: href("logs") }, "全部活动"), evList(S.events.slice(0, 6), true))));
+  const guide = onboarding();
+  if (!S.servers.length) { setHead("还没有节点"); return h("div", { class: "stack" }, guide); }
+  let id = RID;
+  if (!id) { try { id = localStorage.getItem("np.node"); } catch (e) {} }
+  const s = S.servers.find((x) => String(x.id) === String(id)) || S.servers[0];
+  try { localStorage.setItem("np.node", s.id); } catch (e) {}
+  return h("div", { class: "stack" }, guide, pageNode(s, RTAB || "overview"));
+}
+// 标题处的节点切换：节点名 ▾，下拉列出所有节点（状态、IP），末尾是添加节点
+function nodeSwitch(s) {
+  const list = h("div", { class: "menu-l hide nsw" },
+    S.servers.map((x) => h("button", { onclick: () => goHash(nodeHref(x.id)) }, h("span", { class: "dot " + nodeSt(x)[1] }),
+      h("span", { style: x.id === s.id ? "font-weight:600" : "" }, x.name), h("span", { class: "sp" }), h("span", { class: "mono faint sm" }, x.public_ip || "待安装"))),
+    h("hr"), h("button", { onclick: addNode }, ic("plus"), "添加节点"));
+  const b = h("button", { class: "nswb", title: "切换节点", onclick: (e) => { e.stopPropagation(); document.querySelectorAll(".menu-l").forEach((m) => m !== list && m.classList.add("hide")); list.classList.toggle("hide"); } }, s.name, ic("down"));
+  return h("span", { class: "menu" }, b, list);
 }
 function usageList() {
   if (!S.users.length) return h("div", { class: "empty" }, "还没有用户");
@@ -899,7 +866,10 @@ function usageList() {
       h("div", { class: "meter sp" }, h("i", { class: u.quota && usedOf(u) / u.quota >= 0.8 ? "warn" : "", style: `width:${Math.min(100, usedOf(u) / max * 100)}%` })),
       h("span", { class: "num" }, fmtBytes(usedOf(u)), u.quota ? h("span", { class: "mute" }, ` / ${fmtBytes(u.quota)}`) : null))));
 }
-function attentionList(list) {
+let ATT_ALL = false;
+function attentionList(list, cap) {
+  if (cap && list.length > cap && !ATT_ALL) return h("div", {}, attentionList(list.slice(0, cap)),
+    h("button", { class: "att-more", onclick: () => { ATT_ALL = true; render(true); } }, `还有 ${list.length - cap} 项，展开全部`, ic("down")));
   if (!list.length) return h("div", { class: "allok" }, h("span", { class: "sev ok" }, ic("check")), h("div", {}, h("b", {}, "一切正常"), h("div", { class: "mute sm" }, "所有节点可用，没有需要处理的事项")));
   return h("div", {}, list.map((x) => h("div", { class: "att" },
     h("span", { class: "sev " + x.sev }, ic(x.icon || SEV_IC[x.sev])),
@@ -915,7 +885,7 @@ const LINE_TAG = { reality: ["Reality", "pur"], hy2: ["Hysteria2", "grn"], cf: [
 
 /* 节点 */
 function pageNodes() {
-  if (RID) return pageNode(S.servers.find((x) => String(x.id) === RID), RTAB || "overview");
+  if (RID) { setTimeout(() => goHash(nodeHref(RID, RTAB)), 0); return h("div", {}); }   // 旧地址 #/nodes/<id> 转到概览
   const on = S.servers.filter(online).length, bad = S.servers.filter((x) => x.status !== "new" && nodeSt(x)[1] !== "ok").length;
   setHead(`${S.servers.length} 个节点`);
   const sum = h("div", { class: "card sumbar" },
@@ -925,8 +895,8 @@ function pageNodes() {
     h("div", {}, h("div", { class: "l" }, "今日流量"), h("div", { class: "v" }, fmtBytes(S.servers.reduce((a, x) => a + (x.today || 0), 0)))),
     h("div", {}, h("div", { class: "l" }, "本月流量"), h("div", { class: "v" }, fmtBytes(S.servers.reduce((a, x) => a + (x.month || 0), 0)))));
   if (!S.servers.length) return h("div", { class: "stack" }, sum, h("div", { class: "card empty" }, h("div", {}, "一个节点对应一台 VPS"), h("div", { style: "margin-top:14px" }, btn("添加节点", addNode, "pri", "plus"))));
-  const tbl = nodeTable(true);
-  return h("div", { class: "stack" }, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("添加节点", addNode, "pri", "plus"), h("span", { class: "sp" }), searchBox("搜索名称或 IP", tbl)), tbl));
+  const tbl = nodeTable("ov");
+  return h("div", { class: "stack" }, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("添加节点", addNode, "pri", "plus"), h("span", { class: "mute sm" }, "点一行在概览中查看该节点"), h("span", { class: "sp" }), searchBox("搜索名称或 IP", tbl)), tbl));
 }
 
 const resetToken = (s) => confirmDlg("重新生成安装命令", "旧的接入令牌立即失效，需要在 VPS 上重新运行安装命令。", "生成", async () => { const d = await api("POST", `/api/servers/${s.id}/action`, { action: "reset_token" }); setTimeout(() => showInstall(d.token, s.id), 0); });
@@ -935,7 +905,9 @@ const nodeAct = (s, a, msg) => act(async () => { await api("POST", `/api/servers
 function pageNode(s, tab) {
   if (!s) { setHead("这个节点已删除"); return h("div", { class: "card empty" }, h("a", { class: "btn", href: href("nodes") }, "返回节点列表")); }
   const [stT, stC] = nodeSt(s), isNew = s.status === "new";
-  setTitle("节点", href("nodes"), s.name, pill(stC, stT));
+  $("#pageCrumb").replaceChildren();
+  $("#pageTitle").replaceChildren(nodeSwitch(s), h("span", { class: "h1st" }, pill(stC, stT)));
+  document.title = `${s.name} · NodePilot`;
   setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", s.agent_version && `Agent ${s.agent_version}`, s.xray_version && `Xray ${s.xray_version}`, !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
     !isNew && btn("封锁检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果")),
     !isNew && menu([["重新优选 Cloudflare IP", nodeAct(s, "optimize", "已安排，几分钟内更新")],
@@ -946,7 +918,10 @@ function pageNode(s, tab) {
   const body = isNew && tab !== "settings" ? nodePending(s) : ({ overview: nodeOverview, lines: nodeLines, relay: nodeRelay, activity: nodeActivity, settings: nodeSettings }[tab] || nodeOverview)(s);
   const bar = xrayBar(s);
   if (bar) $("#pageBar").replaceChildren(bar);
-  return h("div", {}, subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)), nodeBanners(s), body);
+  const att = tab === "overview" || !tab ? attention() : [];
+  return h("div", {}, subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)),
+    att.length ? h("div", { class: "card", style: "margin-bottom:16px" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), h("span", { class: "pill warn" }, String(att.length)), h("span", { class: "sp" }), h("span", { class: "mute sm" }, "包含所有节点和用户")), attentionList(att, 3)) : null,
+    nodeBanners(s), body);
 }
 function nodeBanners(s) {
   const out = [];
@@ -1013,6 +988,7 @@ function lineSvg(a, b, H, fixedMax) {
 }
 function resCards(s) {
   const m = s.metrics || {}, st = m.static || {}, hs = m.hist || [];
+  if (s.status !== "new" && !online(s)) return h("div", { class: "card empty", style: "padding:20px" }, `节点离线，没有实时资源数据（最后心跳 ${ago(s.last_seen)}）`);
   if (!hs.length) return s.status === "new" ? null : h("div", { class: "card empty", style: "padding:20px" }, s.agent_version && verLt(s.agent_version, "0.22.0") ? "把 Agent 升级到 0.22.0 以上后显示服务器资源" : "正在采集服务器资源…");
   const col = (i) => hs.map((x) => x[i]), last = hs[hs.length - 1];
   const avg = (v) => (v.reduce((a, x) => a + x, 0) / v.length).toFixed(1), peak = (v) => Math.max(...v).toFixed(1);
@@ -1735,7 +1711,7 @@ function setIntegrations() {
         S.cfToken && btn("清除", () => confirmDlg("清除 Cloudflare 令牌", "之后更换 IP 需要手动修改 DNS 解析。", "清除", async () => { await api("POST", "/api/settings/cloudflare", { clear: true }); await refresh(); }), "ghost danger"))),
     gpCard(),
     scard("CDN 域名解析", S.cfToken ? pill("ok", "自动更新") : pill("idle", "手动维护"),
-      hosts.length ? hosts.map((x) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k mono" }, lnk(href("nodes", x.id), x.cf_host)), h("span", { class: "v mono" }, "→ " + (x.public_ip || "—"))))
+      hosts.length ? hosts.map((x) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k mono" }, lnk(nodeHref(x.id), x.cf_host)), h("span", { class: "v mono" }, "→ " + (x.public_ip || "—"))))
         : h("div", { class: "mute" }, "还没有节点设置 CDN 域名")));
 }
 
