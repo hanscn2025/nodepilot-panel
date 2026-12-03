@@ -374,6 +374,13 @@ select{appearance:auto}
 .mtop .menu-l.nsw{left:0;right:auto;min-width:280px;font-weight:400}
 .att-more{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:40px;border:0;border-top:1px solid var(--line2);background:none;color:var(--mute);font:inherit;font-size:13px;cursor:pointer;border-radius:0 0 8px 8px}
 .att-more:hover{color:var(--strong);background:var(--hover)}.att-more svg{width:14px;height:14px}
+.nbadge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:11px;line-height:18px;text-align:center;background:var(--hover);color:var(--fg2)}
+.nbadge.warn{background:var(--warn-bg);color:var(--warn-t)}.nbadge.bad{background:var(--bad-bg);color:var(--bad-t)}
+.menu-l .nbadge{margin-left:6px}
+.lg{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--mute);margin-left:16px}.lg b{color:var(--fg);font-weight:500}
+.lg i{display:inline-block;width:16px;height:0;border-top:2px solid var(--fg)}.lg i.dash{border-top:2px dashed var(--faint)}
+.blk-t{display:flex;align-items:center;gap:8px;margin-bottom:12px}.blk-t h2{margin:0;font-size:15px;font-weight:600;color:var(--strong)}
+.blk{margin-bottom:24px}.blk:last-child{margin-bottom:0}.blk+.blk{margin-top:0}
 </style>
 </head>
 <body>
@@ -634,7 +641,10 @@ const userHref = (id) => `#/users/${id}`;
 const goHash = (u) => { if (location.hash === u) render(true); else location.hash = u; };
 
 function renderNav() {
-  $("#tabs").replaceChildren(...Object.entries(PAGES).map(([k, p]) => h("a", { class: "nav" + (k === PAGE ? " on" : ""), href: href(k) }, ic(p.icon), p.t)));
+  // 菜单上显示各处待处理的数量：节点的事算在「概览」（节点仪表盘）上
+  const att = attention(), cnt = { overview: att.filter((x) => typeof x.where === "number"), users: att.filter((x) => x.where === "users"), settings: att.filter((x) => x.where === "settings") };
+  $("#tabs").replaceChildren(...Object.entries(PAGES).map(([k, p]) => h("a", { class: "nav" + (k === PAGE ? " on" : ""), href: href(k) }, ic(p.icon), p.t,
+    cnt[k]?.length ? h("span", { class: "nbadge " + (cnt[k].some((x) => x.sev === "bad") ? "bad" : cnt[k].some((x) => x.sev === "warn") ? "warn" : "") }, cnt[k].length) : null)));
   $("#ver").textContent = "v" + S.ver.panel;
 }
 function go(pg, id, q) { goHash(href(pg, id, q)); }
@@ -723,25 +733,29 @@ function curLine(s) {
 }
 
 // 需要管理员动手的事：每条写清影响和下一步
+// 需要人动手的事。每条带归属 where：节点 id（显示在该节点的仪表盘）、"users"（用户页）、"settings"（设置页）
 function attention() {
-  const out = [], A = (sev, title, desc, label, fn, icon) => out.push({ sev, title, desc, label, fn, icon });
+  const out = []; let W = null;
+  const A = (sev, title, desc, label, fn, icon) => out.push({ sev, title, desc, label, fn, icon, where: W });
   for (const s of S.servers) {
-    const node = () => goHash(nodeHref(s.id));
-    if (s.status === "new") { A("info", `${s.name} 等待安装 Agent`, "在 VPS 上以 root 运行安装命令，完成后自动上线。", "安装命令", () => resetToken(s), "terminal"); continue; }
+    W = s.id;
+    const logs = () => diagDialog(s, "xray"), rel = () => goHash(nodeHref(s.id, "relay"));
+    if (s.status === "new") { A("info", "等待安装 Agent", "在 VPS 上以 root 运行安装命令，完成后自动上线。", "安装命令", () => resetToken(s), "terminal"); continue; }
     if (!online(s)) {
       const via = allRelays().filter((r) => r.via_id === s.id).length;
-      A("bad", `${s.name} 已离线 ${dur(S.now - s.last_seen)}`, `Agent 停止上报心跳，通常是 VPS 关机或网络中断。${via ? `经它中转的 ${via} 条加速线路同时不可用。` : ""}`, "查看节点", node, "power"); continue;
+      A("bad", `已离线 ${dur(S.now - s.last_seen)}`, `Agent 停止上报心跳，检查 VPS 是否开机、网络是否正常。${via ? `经它中转的 ${via} 条加速线路同时不可用。` : ""}`, null, null, "power"); continue;
     }
-    if (!s.xray_running && s.xray_stopped) A("info", `${s.name} 的 Xray 已手动停止`, "这个节点的线路暂时不可用，启动后恢复。", "启动", xrayAct(s, "start_xray", "已通知，几秒内启动"), "play");
-    else if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
-    if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
+    if (!s.xray_running && s.xray_stopped) A("info", "Xray 已手动停止", "这个节点的线路暂时不可用，启动后恢复。", "启动", xrayAct(s, "start_xray", "已通知，几秒内启动"), "play");
+    else if (!s.xray_running) A("bad", "Xray 未运行", "Agent 会自动尝试重启；持续出现请查看日志。", "查看日志", logs, "cpu");
+    if (s.status === "ip_blocked") A("warn", "IP 受限，已自动切到 CDN 线路", "更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
       act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，几秒内识别新 IP"); }), "shield");
-    if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node, "alert");
-    if (agentManual(s)) A("warn", `${s.name} 的 Agent 需要手动升级`, `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s), "up");
-    for (const r of s.relays) if (r.enabled && r.info.ok === false) A("warn", `加速线路「${s.name}-${r.name}」不可用`, r.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")), "route");
-    for (const l of s.landings) if (l.enabled && l.info.ok === false) A("warn", `出口代理「${l.name}」不可用`, l.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")), "globe");
-    if (gpLow(s)) A("info", `${s.name} 的封锁检测额度不足`, "检测已推迟，15 分钟后自动重试；共享 IP 的节点可配置 Globalping 令牌。", "设置令牌", () => go("settings", "integrations"), "gauge");
+    if (s.last_error) A("warn", "配置异常", s.last_error, "查看日志", logs, "alert");
+    if (agentManual(s)) A("warn", "Agent 需要手动升级", `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s), "up");
+    for (const r of s.relays) if (r.enabled && r.info.ok === false) A("warn", `加速线路「${r.name}」不可用`, r.info.err || "检测失败", "查看", rel, "route");
+    for (const l of s.landings) if (l.enabled && l.info.ok === false) A("warn", `出口代理「${l.name}」不可用`, l.info.err || "检测失败", "查看", rel, "globe");
+    if (gpLow(s)) A("info", "封锁检测额度不足", "检测已推迟，15 分钟后自动重试；共享 IP 的节点可配置 Globalping 令牌。", "设置令牌", () => go("settings", "integrations"), "gauge");
   }
+  W = "users";
   for (const u of S.users) {
     if (!u.enabled) continue;
     const edit = () => editUser(u), used = usedOf(u), left = daysLeft(u);
@@ -751,10 +765,16 @@ function attention() {
       A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit, "gauge"); }
     if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
+  W = "settings";
   if (S.ver.latest && verLt(S.ver.panel, S.ver.latest)) A("info", `NodePilot 有新版本 v${S.ver.latest}`, (S.ver.pending?.[0]?.notes || []).slice(0, 2).join("；") || `当前 v${S.ver.panel}`, "查看更新", () => go("settings", "update"), "up");
   if (S.servers.some((x) => x.gp_info?.bad)) A("warn", "Globalping 令牌无效", "封锁检测已改用各节点的免费额度。", "更新令牌", () => go("settings", "integrations"), "key");
   const rank = { bad: 0, warn: 1, info: 2 };
   return out.sort((a, b) => rank[a.sev] - rank[b.sev]);
+}
+// 某个归属下的待处理卡片（没有就不显示）
+function attCard(items) {
+  if (!items.length) return null;
+  return h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), h("span", { class: "pill " + (items.some((x) => x.sev === "bad") ? "bad" : "warn") }, String(items.length))), attentionList(items, 3));
 }
 const SEV_IC = { bad: "alert", warn: "gauge", info: "info" };
 // 节点状态表：概览和节点页共用，点一行进入节点详情
@@ -852,8 +872,9 @@ function pageOverview() {
 // 标题处的节点切换：节点名 ▾，下拉列出所有节点（状态、IP），末尾是添加节点
 function nodeSwitch(s) {
   const list = h("div", { class: "menu-l hide nsw" },
-    S.servers.map((x) => h("button", { onclick: () => goHash(nodeHref(x.id)) }, h("span", { class: "dot " + nodeSt(x)[1] }),
-      h("span", { style: x.id === s.id ? "font-weight:600" : "" }, x.name), h("span", { class: "sp" }), h("span", { class: "mono faint sm" }, x.public_ip || "待安装"))),
+    S.servers.map((x) => { const n = attention().filter((a) => a.where === x.id).length;
+      return h("button", { onclick: () => goHash(nodeHref(x.id)) }, h("span", { class: "dot " + nodeSt(x)[1] }),
+        h("span", { style: x.id === s.id ? "font-weight:600" : "" }, x.name), n ? h("span", { class: "nbadge warn" }, n) : null, h("span", { class: "sp" }), h("span", { class: "mono faint sm" }, x.public_ip || "待安装")); }),
     h("hr"), h("button", { onclick: addNode }, ic("plus"), "添加节点"));
   const b = h("button", { class: "nswb", title: "切换节点", onclick: (e) => { e.stopPropagation(); document.querySelectorAll(".menu-l").forEach((m) => m !== list && m.classList.add("hide")); list.classList.toggle("hide"); } }, s.name, ic("down"));
   return h("span", { class: "menu" }, b, list);
@@ -874,7 +895,7 @@ function attentionList(list, cap) {
   return h("div", {}, list.map((x) => h("div", { class: "att" },
     h("span", { class: "sev " + x.sev }, ic(x.icon || SEV_IC[x.sev])),
     h("div", { class: "sp", style: "min-width:0" }, h("b", {}, x.title), h("div", { class: "mute sm" }, x.desc)),
-    btn(x.label, x.fn, "sm"))));
+    x.label ? btn(x.label, x.fn, "sm") : null)));
 }
 // 列表搜索：只隐藏不匹配的行，不重绘（输入框不会失去焦点）
 function searchBox(ph, tbl) {
@@ -908,20 +929,18 @@ function pageNode(s, tab) {
   $("#pageCrumb").replaceChildren();
   $("#pageTitle").replaceChildren(nodeSwitch(s), h("span", { class: "h1st" }, pill(stC, stT)));
   document.title = `${s.name} · NodePilot`;
-  setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", s.agent_version && `Agent ${s.agent_version}`, s.xray_version && `Xray ${s.xray_version}`, !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
+  const up = s.metrics?.static?.uptime;
+  setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", online(s) && up && `已运行 ${Math.floor(up / 86400)} 天`, !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
     !isNew && btn("封锁检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果")),
     !isNew && menu([["重新优选 Cloudflare IP", nodeAct(s, "optimize", "已安排，几分钟内更新")],
-      ["切换 Xray 版本", () => xrayDialog(s)],
       ["更换直连端口", () => confirmDlg("更换直连端口", "直连线路改用随机新端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); })]]));
   const nRel = s.relays.length + s.landings.length;
   const tabs = [["overview", "概况"], ["lines", "线路", s.routes.filter((r) => PROTO[r.kind] && r.enabled).length], ["relay", "加速与出口", nRel || null], ["activity", "活动"], ["settings", "设置"]];
   const body = isNew && tab !== "settings" ? nodePending(s) : ({ overview: nodeOverview, lines: nodeLines, relay: nodeRelay, activity: nodeActivity, settings: nodeSettings }[tab] || nodeOverview)(s);
-  const bar = xrayBar(s);
-  if (bar) $("#pageBar").replaceChildren(bar);
-  const att = tab === "overview" || !tab ? attention() : [];
+  // 只显示这台节点自己的待处理事项
+  const mine = attention().filter((x) => x.where === s.id);
   return h("div", {}, subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)),
-    att.length ? h("div", { class: "card", style: "margin-bottom:16px" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), h("span", { class: "pill warn" }, String(att.length)), h("span", { class: "sp" }), h("span", { class: "mute sm" }, "包含所有节点和用户")), attentionList(att, 3)) : null,
-    nodeBanners(s), body);
+    mine.length ? h("div", { style: "margin-bottom:16px" }, attCard(mine)) : null, body);
 }
 function nodeBanners(s) {
   const out = [];
@@ -958,16 +977,11 @@ function nodeOverview(s) {
       h("div", { class: "mute sm" }, `本月 ${fmtBytes(s.month || 0)} · ${s.month_users || 0} 个用户在用`),
       h("div", { class: "cbars tb" }, days.map((x) => h("i", { style: `height:${Math.max(4, x.bytes / mx * 100)}%`, title: `${x.day.slice(5)} ${fmtBytes(x.bytes)}` }))),
       h("div", { class: "axis" }, h("span", {}, "14 天前"), h("span", {}, "今天"))));
-  const lines = s.routes.filter((r) => PROTO[r.kind]).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
-  const ext = [...s.relays.map((r) => ({ n: r.name, k: relayKind(r), st: relayStatus(r, s) })), ...s.landings.map((l) => ({ n: l.name, k: "出口代理" + (l.info.ip ? ` · ${l.info.ip}` : ""), st: landStatus(l, s) }))];
-  return h("div", { class: "stack" }, resCards(s), health,
-    h("div", { class: "cols2" },
-      card("用户可用的线路", h("a", { class: "btn ghost sm", href: nodeHref(s.id, "lines") }, "管理 →"),
-        h("div", { class: "card-b list" }, lines.map((r) => { const noD = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host;
-          return kv(h("span", {}, PROTO[r.kind][0], h("small", {}, PROTO[r.kind][1])), h("span", {}, h("span", { class: "mute", style: "margin-right:14px" }, !r.enabled ? "已关闭" : noD ? "未设 CDN 域名" : ROLE[r.kind]), h("span", { class: "mono" }, r.enabled && !noD ? `:${r.port}` : "—"))); }))),
-      card("加速与出口", menu([["添加加速线路", () => relayForm(s)], ["添加出口代理", () => exitForm(null, s)]], "添加"),
-        ext.length ? h("div", { class: "card-b list" }, ext.map((x) => kv(h("span", {}, x.n, h("small", {}, x.k)), pill(x.st[1], x.st[0]))))
-        : h("div", { class: "empty" }, "国内直连慢时，可以加一条加速线路"))));
+  const sec = (title, right, ...body) => h("section", { class: "blk" }, h("div", { class: "blk-t" }, h("h2", {}, title), h("span", { class: "sp" }), right), body);
+  return h("div", {},
+    sec("Xray 内核", null, xrayBar(s)),
+    sec("服务器资源", h("span", { class: "mute sm" }, "近 15 分钟"), resCards(s)),
+    sec("网络质量", null, health));
 }
 // 服务器资源：CPU / 内存 / 交换 / 存储 + 整体速度 + 连接数（agent 每 10 秒采样，近 15 分钟）
 const fmtRate = (n) => `${fmtBytes(n)}/s`;
@@ -1005,11 +1019,12 @@ function resCards(s) {
       card("traffic", "交换空间", 3, st.swap_total ? `${fmtBytes(st.swap_used || 0)} / ${fmtBytes(st.swap_total)}` : "未启用"),
       card("disk", "存储", 4, `${fmtBytes(st.disk_used || 0)} / ${fmtBytes(st.disk_total || 0)}`)),
     h("div", { class: "cols21" },
-      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "整体速度"), h("span", { class: "mute sm" }, `近 ${span} 分钟 · 默认网卡`), h("span", { class: "sp" }),
-          h("span", { class: "sm" }, h("span", { class: "mute" }, "↑ 上传 "), fmtRate(last[6]), h("span", { class: "mute", style: "margin-left:14px" }, "↓ 下载 "), fmtRate(last[5]))),
-        h("div", { class: "chart" }, lineSvg(rx, tx, 150), h("div", { class: "ax" }, h("span", {}, "实线 下载 · 虚线 上传"), h("span", {}, `峰值 ↓ ${fmtRate(Math.max(...rx))} · ↑ ${fmtRate(Math.max(...tx))}`)))),
-      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "连接数"), h("span", { class: "sp" }), h("span", { class: "sm" }, h("span", { class: "mute" }, "TCP "), String(last[7]), h("span", { class: "mute", style: "margin-left:14px" }, "UDP "), String(last[8]))),
-        h("div", { class: "chart" }, lineSvg(tcp, udp, 150), h("div", { class: "ax" }, h("span", {}, "实线 TCP · 虚线 UDP"), h("span", {}, `运行 ${Math.floor((st.uptime || 0) / 86400)} 天`))))));
+      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "网速"), h("span", { class: "sp" }),
+          h("span", { class: "lg" }, h("i", { class: "solid" }), "下载 ", h("b", {}, fmtRate(last[5]))), h("span", { class: "lg" }, h("i", { class: "dash" }), "上传 ", h("b", {}, fmtRate(last[6])))),
+        h("div", { class: "chart" }, lineSvg(rx, tx, 150), h("div", { class: "ax" }, h("span", {}, `${span} 分钟前`), h("span", {}, `峰值 下载 ${fmtRate(Math.max(...rx))} · 上传 ${fmtRate(Math.max(...tx))}`)))),
+      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "连接数"), h("span", { class: "sp" }),
+          h("span", { class: "lg" }, h("i", { class: "solid" }), "TCP ", h("b", {}, String(last[7]))), h("span", { class: "lg" }, h("i", { class: "dash" }), "UDP ", h("b", {}, String(last[8])))),
+        h("div", { class: "chart" }, lineSvg(tcp, udp, 150), h("div", { class: "ax" }, h("span", {}, `${span} 分钟前`), h("span", {}, "现在"))))));
 }
 const ORDER = ["reality", "hy2", "cf", "cfws", "ss"];
 const ROLE = { reality: "主力", hy2: "部分网络更快", cf: "IP 受限时启用", cfws: "IP 受限时启用", ss: "机场链式落地，不进订阅" };
@@ -1285,6 +1300,7 @@ function pageUsers() {
     h("div", {}, h("div", { class: "l" }, "已暂停"), h("div", { class: "v" }, h("span", { class: "dot bad" }), S.users.filter((u) => u.enabled && u.blocked).length)),
     h("div", {}, h("div", { class: "l" }, "已停用"), h("div", { class: "v" }, h("span", { class: "dot" }), S.users.filter((u) => !u.enabled).length)),
     h("div", {}, h("div", { class: "l" }, "今日流量"), h("div", { class: "v" }, fmtBytes(S.users.reduce((a, u) => a + (u.today || 0), 0)))));
+  const uatt = attCard(attention().filter((x) => x.where === "users"));
   if (!S.users.length) return h("div", { class: "stack" }, sum, h("div", { class: "card empty" }, h("div", {}, "新建用户后，把订阅分享给对方即可使用"), h("div", { style: "margin-top:14px" }, btn("新建用户", addUser, "pri", "plus"))));
   const rels = allRelays(), lands = allLands();
   const tbl = h("div", { class: "tw" }, h("table", { class: "ut utu" },
@@ -1308,7 +1324,7 @@ function pageUsers() {
           h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${u.quota ? pct : 0}%` }))),
         h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag" }, "长期有效")));
     }))));
-  return h("div", { class: "stack" }, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("新建用户", addUser, "pri", "plus"), h("span", { class: "sp" }), searchBox("搜索用户", tbl)), tbl));
+  return h("div", { class: "stack" }, uatt, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("新建用户", addUser, "pri", "plus"), h("span", { class: "sp" }), searchBox("搜索用户", tbl)), tbl));
 }
 
 // 各客户端的一键导入（订阅链接会按客户端自动生成对应格式）。图标来自各客户端官方仓库 / App Store，仅用于标识客户端
@@ -1467,7 +1483,8 @@ function pageSettings() {
   if (!SET_TABS[SET_TAB]) SET_TAB = "security";
   const body = { security: setSecurity, notify: setNotify, integrations: setIntegrations, appearance: setAppearance, update: setUpdate, backup: setBackup }[SET_TAB]();
   setTimeout(() => document.querySelector(".tab.on")?.scrollIntoView({ inline: "nearest", block: "nearest" }), 0);   // 窄屏时当前分类可能在标签栏外
-  return h("div", {},
+  const satt = attCard(attention().filter((x) => x.where === "settings"));
+  return h("div", {}, satt ? h("div", { style: "margin-bottom:16px" }, satt) : null,
     h("nav", { class: "tabs", "aria-label": "设置分类" }, Object.entries(SET_TABS).map(([k, [t, i]]) =>
       h("a", { class: "tab" + (k === SET_TAB ? " on" : ""), href: href("settings", k) }, ic(i), t))),
     body);
