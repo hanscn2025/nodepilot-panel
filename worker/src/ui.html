@@ -367,6 +367,8 @@ select{appearance:auto}
 .stat.res .rchart{display:block;width:calc(100% + 40px);height:46px;margin:6px -20px 0}
 .chart .rchart{display:block;width:100%;height:150px}
 @media (max-width:760px){#pageBar{padding:12px 16px 0}.stat.res .rchart{width:calc(100% + 28px);margin:6px -14px 0}}
+.ucell{display:flex;align-items:center;gap:8px;min-width:110px}.ucell .mono{width:34px;text-align:right}.ucell .meter{flex:1;height:6px;display:block}
+.stat.res .mm:empty{display:none}
 </style>
 </head>
 <body>
@@ -750,7 +752,27 @@ function attention() {
 }
 const SEV_IC = { bad: "alert", warn: "gauge", info: "info" };
 // 节点状态表：概览和节点页共用，点一行进入节点详情
+function nodeTableOv() {
+  return h("div", { class: "tw" }, h("table", { class: "ut" },
+    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针连接直连端口的结果（每小时一次）" }, "直连测试"),
+      h("th", { class: "hide-t" }, "CPU"), h("th", { class: "hide-t" }, "内存"), h("th", { class: "hide-m" }, "实时网速"), h("th", { class: "hide-m" }, "今日流量"), h("th", { class: "hide-t" }, "心跳"))),
+    h("tbody", {}, S.servers.map((s) => {
+      const [ct, cc] = nodeSt(s), rc = online(s) ? reach(s) : null, last = online(s) ? (s.metrics?.hist || []).at(-1) : null;
+      return h("tr", { class: "go", "data-q": `${s.name} ${s.public_ip || ""}`.toLowerCase(), onclick: () => goHash(nodeHref(s.id)) },
+        h("td", {}, h("a", { class: "lk", href: nodeHref(s.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, s.name), h("div", { class: "mono mute" }, s.public_ip || "—")),
+        h("td", {}, pill(cc, ct)),
+        h("td", { class: "hide-m", title: rc ? `国内 ${rc.ok}/${rc.tot} 个探针可达 · ${ago(rc.at)}` : "" }, rc ? ispCell(s.checks[0].detail.find((x) => x.port !== 22) || s.checks[0].detail[0]) : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-t" }, usage(last ? last[1] : null)),
+        h("td", { class: "hide-t" }, usage(last ? last[2] : null)),
+        h("td", { class: "hide-m mono nowrap" }, last ? [h("span", { class: "mute" }, "↓ "), fmtRate(last[5]), h("span", { class: "mute" }, "  ↑ "), fmtRate(last[6])] : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-m nowrap" }, fmtBytes(s.today)),
+        h("td", { class: "hide-t mute nowrap" }, s.status === "new" ? "—" : ago(s.last_seen)));
+    }))));
+}
+// 表格里的资源小条：百分比 + 细进度条
+const usage = (v) => v == null ? h("span", { class: "mute" }, "—") : h("div", { class: "ucell" }, h("span", { class: "mono" }, `${Math.round(v)}%`), h("span", { class: "meter" }, h("i", { class: v >= 90 ? "bad" : v >= 75 ? "warn" : "", style: `width:${Math.min(100, v)}%` })));
 function nodeTable(full) {
+  if (full === "ov") return nodeTableOv();
   return h("div", { class: "tw" }, h("table", { class: "ut" },
     h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针连接直连端口的结果（每小时一次）" }, "直连测试"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
       h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, full ? h("th", { class: "hide-t" }, "Agent") : null, h("th", { class: "hide-m" }, "心跳"))),
@@ -811,31 +833,60 @@ function stat(url, icon, label, value, sub, foot) {
 }
 const segbar = (items) => h("div", { class: "segbar" }, items.map(([c, t]) => h("i", { class: c, title: t })));
 
+// 所有在线节点的资源样本按时间对齐求和（从最新往前对齐），用于概览的实时网速和连接数
+function sumHist(idx) {
+  const hs = S.servers.filter(online).map((s) => s.metrics?.hist || []).filter((x) => x.length);
+  const n = Math.max(0, ...hs.map((x) => x.length));
+  return Array.from({ length: n }, (_, i) => hs.reduce((a, x) => a + (x[x.length - n + i]?.[idx] || 0), 0));
+}
+// 概览顶部控制栏：整体状态在左，常用操作在右
+function overviewBar(att) {
+  const on = S.servers.filter(online).length, bad = att.filter((x) => x.sev === "bad").length;
+  const st = !S.servers.length ? ["还没有节点", "idle"] : bad ? [`${bad} 项故障`, "bad"] : att.length ? [`${att.length} 项需要处理`, "warn"] : ["服务正常", "ok"];
+  const tb = (label, icon, fn, cls) => h("button", { class: "tbtn " + (cls || ""), onclick: fn }, ic(icon), label);
+  return h("div", { class: "xbar" },
+    h("a", { class: "xstat " + st[1], href: att.length ? "#att" : href("nodes") }, h("span", { class: "dot " + st[1] }), st[0], h("span", { class: "mono" }, `${on}/${S.servers.length} 节点在线`)),
+    h("span", { class: "mono faint sm" }, `NodePilot v${S.ver.panel}`),
+    S.ver.latest && verLt(S.ver.panel, S.ver.latest) ? h("a", { class: "tag org", href: href("settings", "update") }, `可更新到 v${S.ver.latest}`) : null,
+    h("span", { class: "sp" }),
+    tb("添加节点", "plus", addNode, "out"), tb("新建用户", "users", addUser),
+    h("span", { class: "vsep" }),
+    tb("活动", "activity", () => go("logs")), tb("更新", "up", () => go("settings", "update")));
+}
 function pageOverview() {
   const att = attention(), guide = onboarding();
   const on = S.servers.filter(online).length, act1 = S.users.filter((u) => userState(u)[1] === "ok").length;
   const today = S.servers.reduce((a, s) => a + (s.today || 0), 0), month = S.servers.reduce((a, s) => a + (s.month || 0), 0), yest = trendDays(2)[0].bytes;
-  const best = S.servers.flatMap((s) => s.custom_ips ? [] : s.cf_ips.map((x) => ({ ...x, s }))).filter((x) => x.ms).sort((a, b) => a.ms - b.ms)[0];
   const soon = S.users.filter((u) => u.enabled && daysLeft(u) != null && daysLeft(u) > 0 && daysLeft(u) <= 7).length;
-  setHead(h("span", {}, `${S.servers.length} 个节点 · ${S.users.length} 个用户 · `, att.length ? h("span", { class: "c-warn" }, `${att.length} 项需要处理`) : h("span", { class: "c-ok" }, "一切正常")),
-    btn("新建用户", addUser), btn("添加节点", addNode, "pri", "plus"));
+  $("#pageBar").replaceChildren(overviewBar(att));
+  setHead("");
   const pct = yest ? Math.round((today - yest) / yest * 100) : null;
   const unit = (str) => { const [n, u] = str.split(" "); return [n, u ? h("small", {}, u) : null]; };
-  const spk = (vals) => { const { svg } = areaSvg(vals, 46, false); svg.setAttribute("class", "spk"); return svg; };
+  const days = trendDays(14).map((x) => x.bytes), rx = sumHist(5), tx = sumHist(6), tcp = sumHist(7);
+  const mm = (l, r) => h("div", { class: "mm" }, h("span", {}, l), h("span", {}, r));
+  // 资源卡风格：图标 + 标签 / 大数字 / 一行说明 / 小字左右两项 / 底部曲线或状态条
+  const rc = (url, icon, label, value, sub, m, foot) => h("a", { class: "stat res", href: url }, h("div", { class: "l" }, h("span", { class: "ic" }, ic(icon)), label), h("div", { class: "v" }, value), h("div", { class: "d" }, sub), m, foot);
+  const bar = (items) => h("div", { class: "segbar", style: "margin:12px 0 16px" }, items.map(([c, t]) => h("i", { class: c, title: t })));
   return h("div", { class: "stack" },
     guide,
     h("div", { class: "stats" },
-      stat(href("nodes"), "server", "在线节点", [String(on), h("small", {}, `/ ${S.servers.length}`)],
+      rc(href("nodes"), "server", "在线节点", [String(on), h("small", {}, `/ ${S.servers.length}`)],
         !S.servers.length ? "还没有节点" : on === S.servers.length ? "全部在线" : h("span", { class: "c-bad" }, `${S.servers.length - on} 个离线`),
-        S.servers.length ? segbar(S.servers.map((x) => [nodeSt(x)[1], `${x.name} ${nodeSt(x)[0]}`])) : null),
-      stat(href("users"), "users", "有效用户", [String(act1), h("small", {}, `/ ${S.users.length}`)], soon ? h("span", { class: "c-warn" }, `${soon} 个 7 天内到期`) : "无即将到期",
-        S.users.length ? segbar(S.users.map((u) => [userState(u)[1], `${u.name} ${userState(u)[0]}`])) : null),
-      stat(href("users"), "traffic", "今日流量", unit(fmtBytes(today)), pct == null ? `本月 ${fmtBytes(month)}` : h("span", {}, h("span", { class: pct >= 0 ? "c-ok" : "c-bad" }, `${pct >= 0 ? "↑" : "↓"} ${Math.abs(pct)}%`), ` 较昨日 · 本月 ${fmtBytes(month)}`), spk(trendDays(14).map((x) => x.bytes))),
-      stat(best ? nodeHref(best.s.id, "lines") : href("nodes"), "cloud", "Cloudflare 优选", best ? [String(best.ms), h("small", {}, "ms")] : "—", best ? `${best.s.name} · ${best.ip}` : "未启用 CDN 线路",
-        S.servers.some((x) => x.cf_ips.length) ? segbar(S.servers.filter((x) => !x.custom_ips && x.cf_ips[0]?.ms).map((x) => [x.cf_ips[0].ms < 160 ? "ok" : x.cf_ips[0].ms < 230 ? "warn" : "bad", `${x.name} ${x.cf_ips[0].ms} ms`])) : null)),
+        mm(`运行正常 ${S.servers.filter((x) => nodeSt(x)[1] === "ok").length}`, `异常 ${S.servers.filter((x) => x.status !== "new" && nodeSt(x)[1] !== "ok").length}`),
+        bar(S.servers.map((x) => [nodeSt(x)[1], `${x.name} ${nodeSt(x)[0]}`]))),
+      rc(href("users"), "users", "有效用户", [String(act1), h("small", {}, `/ ${S.users.length}`)], soon ? h("span", { class: "c-warn" }, `${soon} 个 7 天内到期`) : "无即将到期",
+        mm(`已暂停 ${S.users.filter((u) => u.enabled && u.blocked).length}`, `已停用 ${S.users.filter((u) => !u.enabled).length}`),
+        bar(S.users.map((u) => [userState(u)[1], `${u.name} ${userState(u)[0]}`]))),
+      rc(href("users"), "traffic", "今日流量", unit(fmtBytes(today)),
+        pct == null ? `本月 ${fmtBytes(month)}` : h("span", {}, h("span", { class: pct >= 0 ? "c-ok" : "c-bad" }, `${pct >= 0 ? "↑" : "↓"} ${Math.abs(pct)}%`), ` 较昨日 · 本月 ${fmtBytes(month)}`),
+        mm(`14 天日均 ${fmtBytes(days.reduce((a, x) => a + x, 0) / 14)}`, `峰值 ${fmtBytes(Math.max(...days))}`), lineSvg(days, null, 46)),
+      rc(href("nodes"), "activity", "实时网速", rx.length ? unit(fmtRate(rx.at(-1) + tx.at(-1))) : "—",
+        rx.length ? `↓ ${fmtRate(rx.at(-1))} · ↑ ${fmtRate(tx.at(-1))} · 连接 ${tcp.at(-1)}` : "节点 Agent 升级到 0.22.0 后显示",
+        mm(rx.length ? `近 15 分钟峰值 ${fmtRate(Math.max(...rx.map((x, i) => x + tx[i])))}` : "", `${S.servers.filter((x) => online(x) && x.metrics?.hist?.length).length} 个节点`),
+        lineSvg(rx.length ? rx.map((x, i) => x + tx[i]) : [0], null, 46))),
     h("div", { class: "cols21" }, trendCard(),
-      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), att.length ? h("span", { class: "pill warn" }, String(att.length)) : null), attentionList(att))),
-    S.servers.length ? h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "节点状态"), h("span", { class: "mute sm" }, "每小时用国内三网探针检测"), h("span", { class: "sp" }), h("a", { class: "btn ghost sm", href: href("nodes") }, "全部节点")), nodeTable()) : null,
+      h("div", { class: "card", id: "att" }, h("div", { class: "card-h" }, h("h3", {}, "需要处理"), att.length ? h("span", { class: "pill warn" }, String(att.length)) : null), attentionList(att))),
+    S.servers.length ? h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "节点状态"), h("span", { class: "mute sm" }, "资源每 10 秒采样 · 直连测试每小时一次"), h("span", { class: "sp" }), h("a", { class: "btn ghost sm", href: href("nodes") }, "全部节点")), nodeTable("ov")) : null,
     h("div", { class: "cols2" },
       card("用户用量", h("a", { class: "btn ghost sm", href: href("users") }, "全部用户"), usageList()),
       card("最近活动", h("a", { class: "btn ghost sm", href: href("logs") }, "全部活动"), evList(S.events.slice(0, 6), true))));
