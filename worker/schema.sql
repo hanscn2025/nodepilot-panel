@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS servers (
   upgrade_at INTEGER NOT NULL DEFAULT 0,   -- 上次让 agent 自动升级的时间（避免反复触发）
   gp_info TEXT NOT NULL DEFAULT '{}',      -- agent 上报的 Globalping 额度状态
   xray_stopped INTEGER NOT NULL DEFAULT 0, -- 管理员手动停止了 Xray（agent 不自动拉起）
+  metrics TEXT NOT NULL DEFAULT '{}',      -- 服务器资源：静态信息 + 近 15 分钟样本（agent 随心跳上报）
   created_at INTEGER NOT NULL
 );
 

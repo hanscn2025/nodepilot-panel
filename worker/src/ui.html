@@ -353,6 +353,20 @@ select{appearance:auto}
 .vrow.on .radio{border-color:var(--strong)}.vrow.on .radio:after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--strong)}
 .vrow.cur .radio{border-color:var(--ok)}.vrow.cur .radio:after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--ok)}
 .diag{margin:12px 0 0;height:min(60vh,520px);overflow:auto;background:var(--hover);border:1px solid var(--line);border-radius:8px;padding:12px 14px;font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-all;color:var(--fg)}
+#pageBar:empty{display:none}
+#pageBar{padding:14px 24px 0;max-width:1600px}
+.xbar{display:flex;align-items:center;gap:10px;padding:8px 10px 8px 12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;flex-wrap:wrap}
+.xstat{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--fg);font:inherit;font-size:13px;cursor:pointer}
+.xstat:hover{border-color:var(--ctl-h)}.xstat .mono{color:var(--mute);font-size:12px}
+.tbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid transparent;border-radius:6px;background:none;color:var(--fg2);font:inherit;font-size:13.5px;cursor:pointer;white-space:nowrap}
+.tbtn:hover{background:var(--hover);color:var(--strong)}
+.tbtn.out{border-color:var(--strong);color:var(--strong)}
+.tbtn.red{color:var(--bad-t)}.tbtn.red:hover{background:var(--bad-bg)}
+.vsep{width:1px;height:18px;background:var(--line);margin:0 4px}
+.stat.res .mm{display:flex;justify-content:space-between;font-size:11.5px;color:var(--mute);margin-top:10px}
+.stat.res .rchart{display:block;width:calc(100% + 40px);height:46px;margin:6px -20px 0}
+.chart .rchart{display:block;width:100%;height:150px}
+@media (max-width:760px){#pageBar{padding:12px 16px 0}.stat.res .rchart{width:calc(100% + 28px);margin:6px -14px 0}}
 </style>
 </head>
 <body>
@@ -394,6 +408,7 @@ select{appearance:auto}
     </div>
   </aside>
   <div class="main">
+    <div id="pageBar"></div>
     <div class="mtop">
       <button class="btn icon ghost mob" id="menuBtn" aria-label="菜单"><svg class="i" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
       <div><div class="pcrumb" id="pageCrumb"></div><h1 id="pageTitle"></h1><div class="sub" id="pageSub"></div></div>
@@ -588,6 +603,8 @@ SVG.cloud = "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9z";
 SVG.activity = "M22 12h-4l-3 9L9 3l-3 9H2";
 SVG.signal = "M2 20h.01M7 20v-4M12 20v-8M17 20V8M22 20V4";
 SVG.power = "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10";
+SVG.mem = "M2 7h20v10H2zM6 17v3M10 17v3M14 17v3M18 17v3M6 10v4M10 10v4M14 10v4M18 10v4";
+SVG.disk = "M22 12H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zM6 16h.01M10 16h.01";
 SVG.calendar = "M3 5h18v16H3zM16 3v4M8 3v4M3 10h18";
 SVG.link = "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
 SVG.route = "M6 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 9v1a5 5 0 0 1-5 5h-2a5 5 0 0 0-5 5v-1";
@@ -620,6 +637,7 @@ function render(force) {
   renderNav();
   const p = ALL[PAGE];
   $("#pageCrumb").replaceChildren();
+  $("#pageBar").replaceChildren();
   $("#pageTitle").textContent = p.t;
   document.title = `${p.t} · NodePilot`;
   $("#pageSub").textContent = "";
@@ -875,7 +893,9 @@ function pageNode(s, tab) {
   const nRel = s.relays.length + s.landings.length;
   const tabs = [["overview", "概况"], ["lines", "线路", s.routes.filter((r) => PROTO[r.kind] && r.enabled).length], ["relay", "加速与出口", nRel || null], ["activity", "活动"], ["settings", "设置"]];
   const body = isNew && tab !== "settings" ? nodePending(s) : ({ overview: nodeOverview, lines: nodeLines, relay: nodeRelay, activity: nodeActivity, settings: nodeSettings }[tab] || nodeOverview)(s);
-  return h("div", {}, xrayBar(s), subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)), nodeBanners(s), body);
+  const bar = xrayBar(s);
+  if (bar) $("#pageBar").replaceChildren(bar);
+  return h("div", {}, subtabs(tabs, tab, (k) => nodeHref(s.id, k === "overview" ? "" : k)), nodeBanners(s), body);
 }
 function nodeBanners(s) {
   const out = [];
@@ -914,7 +934,7 @@ function nodeOverview(s) {
       h("div", { class: "axis" }, h("span", {}, "14 天前"), h("span", {}, "今天"))));
   const lines = s.routes.filter((r) => PROTO[r.kind]).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
   const ext = [...s.relays.map((r) => ({ n: r.name, k: relayKind(r), st: relayStatus(r, s) })), ...s.landings.map((l) => ({ n: l.name, k: "出口代理" + (l.info.ip ? ` · ${l.info.ip}` : ""), st: landStatus(l, s) }))];
-  return h("div", { class: "stack" }, health,
+  return h("div", { class: "stack" }, resCards(s), health,
     h("div", { class: "cols2" },
       card("用户可用的线路", h("a", { class: "btn ghost sm", href: nodeHref(s.id, "lines") }, "管理 →"),
         h("div", { class: "card-b list" }, lines.map((r) => { const noD = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host;
@@ -922,6 +942,47 @@ function nodeOverview(s) {
       card("加速与出口", menu([["添加加速线路", () => relayForm(s)], ["添加出口代理", () => exitForm(null, s)]], "添加"),
         ext.length ? h("div", { class: "card-b list" }, ext.map((x) => kv(h("span", {}, x.n, h("small", {}, x.k)), pill(x.st[1], x.st[0]))))
         : h("div", { class: "empty" }, "国内直连慢时，可以加一条加速线路"))));
+}
+// 服务器资源：CPU / 内存 / 交换 / 存储 + 整体速度 + 连接数（agent 每 10 秒采样，近 15 分钟）
+const fmtRate = (n) => `${fmtBytes(n)}/s`;
+function lineSvg(a, b, H, fixedMax) {
+  const W = 800, max = fixedMax || Math.max(1, ...a, ...(b || [])), NS = "http://www.w3.org/2000/svg";
+  const el = (t, at) => { const e = document.createElementNS(NS, t); for (const k in at) e.setAttribute(k, at[k]); return e; };
+  const pts = (v) => v.map((x, i) => [v.length > 1 ? i * W / (v.length - 1) : W / 2, H - 2 - x / max * (H - 10)]);
+  const path = (p) => p.map((q, i) => (i ? "L" : "M") + q[0].toFixed(1) + " " + q[1].toFixed(1)).join(" ");
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "rchart" });
+  const gid = "r" + Math.random().toString(36).slice(2, 8), gr = el("linearGradient", { id: gid, x1: 0, x2: 0, y1: 0, y2: 1 });
+  gr.append(el("stop", { offset: 0, style: "stop-color:var(--fg);stop-opacity:.16" }), el("stop", { offset: 1, style: "stop-color:var(--fg);stop-opacity:0" }));
+  const defs = el("defs", {}); defs.append(gr); svg.append(defs);
+  svg.append(el("line", { x1: 0, x2: W, y1: H / 2, y2: H / 2, style: "stroke:var(--line)", "stroke-dasharray": "4 4", "vector-effect": "non-scaling-stroke" }));
+  const pa = pts(a.length ? a : [0]);
+  svg.append(el("path", { d: `${path(pa)} L${W} ${H} L0 ${H} Z`, fill: `url(#${gid})` }), el("path", { d: path(pa), fill: "none", style: "stroke:var(--fg)", "stroke-width": 1.6, "vector-effect": "non-scaling-stroke" }));
+  if (b) svg.append(el("path", { d: path(pts(b.length ? b : [0])), fill: "none", style: "stroke:var(--faint)", "stroke-width": 1.4, "stroke-dasharray": "5 4", "vector-effect": "non-scaling-stroke" }));
+  return svg;
+}
+function resCards(s) {
+  const m = s.metrics || {}, st = m.static || {}, hs = m.hist || [];
+  if (!hs.length) return s.status === "new" ? null : h("div", { class: "card empty", style: "padding:20px" }, s.agent_version && verLt(s.agent_version, "0.22.0") ? "把 Agent 升级到 0.22.0 以上后显示服务器资源" : "正在采集服务器资源…");
+  const col = (i) => hs.map((x) => x[i]), last = hs[hs.length - 1];
+  const avg = (v) => (v.reduce((a, x) => a + x, 0) / v.length).toFixed(1), peak = (v) => Math.max(...v).toFixed(1);
+  const card = (icon, label, i, sub) => { const v = col(i);
+    return h("div", { class: "stat res" }, h("div", { class: "l" }, h("span", { class: "ic" }, ic(icon)), label),
+      h("div", { class: "v" }, String(last[i]), h("small", {}, "%")), h("div", { class: "d" }, sub),
+      h("div", { class: "mm" }, h("span", {}, `均值 ${avg(v)}%`), h("span", {}, `峰值 ${peak(v)}%`)), lineSvg(v, null, 46, 100)); };
+  const span = hs.length > 1 ? Math.round((hs[hs.length - 1][0] - hs[0][0]) / 60) : 0;
+  const rx = col(5), tx = col(6), tcp = col(7), udp = col(8);
+  return h("div", { class: "stack" },
+    h("div", { class: "stats" },
+      card("cpu", "CPU", 1, `${st.cores || "?"} 核 · 负载 ${(st.load || []).join(" / ") || "—"}`),
+      card("mem", "内存", 2, `${fmtBytes(st.mem_used || 0)} / ${fmtBytes(st.mem_total || 0)}`),
+      card("traffic", "交换空间", 3, st.swap_total ? `${fmtBytes(st.swap_used || 0)} / ${fmtBytes(st.swap_total)}` : "未启用"),
+      card("disk", "存储", 4, `${fmtBytes(st.disk_used || 0)} / ${fmtBytes(st.disk_total || 0)}`)),
+    h("div", { class: "cols21" },
+      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "整体速度"), h("span", { class: "mute sm" }, `近 ${span} 分钟 · 默认网卡`), h("span", { class: "sp" }),
+          h("span", { class: "sm" }, h("span", { class: "mute" }, "↑ 上传 "), fmtRate(last[6]), h("span", { class: "mute", style: "margin-left:14px" }, "↓ 下载 "), fmtRate(last[5]))),
+        h("div", { class: "chart" }, lineSvg(rx, tx, 150), h("div", { class: "ax" }, h("span", {}, "实线 下载 · 虚线 上传"), h("span", {}, `峰值 ↓ ${fmtRate(Math.max(...rx))} · ↑ ${fmtRate(Math.max(...tx))}`)))),
+      h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "连接数"), h("span", { class: "sp" }), h("span", { class: "sm" }, h("span", { class: "mute" }, "TCP "), String(last[7]), h("span", { class: "mute", style: "margin-left:14px" }, "UDP "), String(last[8]))),
+        h("div", { class: "chart" }, lineSvg(tcp, udp, 150), h("div", { class: "ax" }, h("span", {}, "实线 TCP · 虚线 UDP"), h("span", {}, `运行 ${Math.floor((st.uptime || 0) / 86400)} 天`))))));
 }
 const ORDER = ["reality", "hy2", "cf", "cfws", "ss"];
 const ROLE = { reality: "主力", hy2: "部分网络更快", cf: "IP 受限时启用", cfws: "IP 受限时启用", ss: "机场链式落地，不进订阅" };
@@ -1484,19 +1545,23 @@ function xrayBar(s) {
   const run = online(s) && s.xray_running, stopped = !!s.xray_stopped;
   const st = !online(s) ? ["节点离线", "bad"] : run ? ["运行中", "ok"] : stopped ? ["已停止", "idle"] : ["未运行", "bad"];
   const ok = canSwitch(s), canStop = ok && !verLt(s.agent_version, "0.20.0");
-  return h("div", { class: "card xbar" },
-    h("span", { class: "pill " + st[1] }, `Xray · ${st[0]}`),
-    h("button", { class: "xver", title: "切换 Xray 版本", onclick: () => xrayDialog(s) }, h("span", { class: "mono" }, `v${s.xray_version.replace(/^v/, "")}`), ic("down")),
-    xrayOld(s) ? h("span", { class: "tag org" }, `可升级到 ${S.ver.xray}`) : S.ver.xray ? h("span", { class: "tag" }, "最新") : null,
+  const tb = (label, icon, fn, cls) => h("button", { class: "tbtn " + (cls || ""), onclick: fn }, ic(icon), label);
+  const sep = () => h("span", { class: "vsep" });
+  return h("div", { class: "xbar" },
+    h("button", { class: "xstat " + st[1], title: "切换 Xray 版本", onclick: () => xrayDialog(s) }, h("span", { class: "dot " + st[1] }), `Xray · ${st[0]}`, h("span", { class: "mono" }, `v${s.xray_version.replace(/^v/, "")}`)),
+    h("span", { class: "mono faint sm" }, `Agent ${s.agent_version || "—"}`),
+    xrayOld(s) ? h("span", { class: "tag org" }, `内核可升级到 ${S.ver.xray}`) : null,
     h("span", { class: "sp" }),
     !ok ? h("span", { class: "mute sm" }, `Agent 升级到 ${S.ver.xraySwitchMin} 后可控制内核`) : null,
-    ok && btn("重启", () => confirmDlg("重启 Xray 内核", `重启「${s.name}」的 Xray 内核，连接会中断几秒。`, "重启", () => xrayAct(s, "restart_xray", "已通知，几秒内重启")()), "", "refresh"),
+    ok && tb("重启", "refresh", () => confirmDlg("重启 Xray 内核", `重启「${s.name}」的 Xray 内核，连接会中断几秒。`, "重启", () => xrayAct(s, "restart_xray", "已通知，几秒内重启")()), "out"),
     canStop && (stopped || !run
-      ? btn("启动", xrayAct(s, "start_xray", "已通知，几秒内启动"), "", "play")
-      : btn("停止", () => confirmDlg("停止 Xray 内核", `停止后「${s.name}」上的所有线路都不可用，直到手动启动。Agent 不会自动拉起。`, "停止", () => xrayAct(s, "stop_xray", "已通知，几秒内停止")()), "", "stop")),
-    ok && btn("切换版本", () => xrayDialog(s), "", "refresh"),
-    btn("日志", () => diagDialog(s, "xray"), "", "log"),
-    btn("配置", () => diagDialog(s, "config"), "", "code"));
+      ? tb("启动", "play", xrayAct(s, "start_xray", "已通知，几秒内启动"), "")
+      : tb("停止", "power", () => confirmDlg("停止 Xray 内核", `停止后「${s.name}」上的所有线路都不可用，直到手动启动。Agent 不会自动拉起。`, "停止", () => xrayAct(s, "stop_xray", "已通知，几秒内停止")()), "red")),
+    ok && sep(),
+    tb("日志", "log", () => diagDialog(s, "xray")),
+    tb("配置", "code", () => diagDialog(s, "config")),
+    ok && sep(),
+    ok && tb("切换版本", "up", () => xrayDialog(s)));
 }
 const restartXray = (s) => xrayAct(s, "restart_xray", "已通知，几秒内重启");
 // 切换 Xray 版本：官方近期版本列表，点选一个再确认（可升级也可降级）

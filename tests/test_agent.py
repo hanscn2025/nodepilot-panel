@@ -325,6 +325,28 @@ class DiagTest(unittest.TestCase):
         self.assertNotIn("PRIVATEKEYVALUE123", json.dumps(m))
 
 
+class MetricsTest(unittest.TestCase):
+    FILES = {
+        "/proc/meminfo": "MemTotal:  2000 kB\nMemAvailable: 500 kB\nSwapTotal: 1000 kB\nSwapFree: 900 kB\n",
+        "/proc/net/sockstat": "sockets: used 1\nTCP: inuse 18 orphan 1\nUDP: inuse 1 mem 0\n",
+        "/proc/net/sockstat6": "TCP6: inuse 6\nUDP6: inuse 2\n",
+        "/proc/net/route": "Iface Destination Gateway\ndocker0 0000FEA9 00000000\neth0 00000000 0101A8C0\n",
+        "/proc/net/dev": "Inter-|\n face |\n  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\ndocker0: 99999 1 0 0 0 0 0 0 99999 1 0 0 0 0 0 0\n",
+        "/proc/stat": "cpu  100 0 100 700 100 0 0 0 0 0\n",
+    }
+
+    def test_readers(self):
+        with mock.patch.object(agent, "_read", side_effect=lambda p: self.FILES[p]), \
+             mock.patch.object(agent.shutil, "disk_usage", return_value=mock.Mock(total=100, used=40)):
+            g = agent.read_gauges()
+            c = agent.read_counters()
+            iface = agent.default_iface()
+        self.assertEqual((g["mem_total"], g["mem_used"]), (2000 * 1024, 1500 * 1024))
+        self.assertEqual((g["swap_used"], g["tcp"], g["udp"]), (100 * 1024, 24, 3), "TCP/UDP 含 IPv6")
+        self.assertEqual(iface, "eth0", "默认路由所在网卡")
+        self.assertEqual(c, (800, 1000, 1000, 2000), "只算默认路由网卡，不算 docker0")
+
+
 class UpgradeTest(unittest.TestCase):
     def test_upgrade_runs_outside_agent(self):
         with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")) as s:

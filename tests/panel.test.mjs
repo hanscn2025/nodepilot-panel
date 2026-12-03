@@ -291,6 +291,16 @@ test("长轮询和日志：有新指令时 wait 立刻返回；节点上传的�
   await hello(srvToken, { applied_version: (await state()).servers[0].version });   // 清掉 diag 指令
 });
 
+test("服务器资源：随心跳保存，状态里能读到", async () => {
+  const v = (await state()).servers[0].version;
+  await hello(srvToken, { applied_version: v, metrics: { static: { cores: 2, mem_total: 2e9 }, hist: [[1, 3.2, 40, 5, 46, 1000, 200, 18, 1], [2, 4.1, 41, 5, 46, 3000, 400, 20, 2]] } });
+  const m = (await state()).servers[0].metrics;
+  assert.equal(m.static.cores, 2);
+  assert.deepEqual(m.hist[1], [2, 4.1, 41, 5, 46, 3000, 400, 20, 2]);
+  await hello(srvToken, { applied_version: v });
+  assert.equal((await state()).servers[0].metrics.hist.length, 2, "老 agent 不带资源数据时保留上一次的");
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");

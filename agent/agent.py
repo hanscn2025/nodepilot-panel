@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -931,6 +931,78 @@ def build_pool(panel, token, state):
 
 
 # ---------------- 主循环 ----------------
+# ---------------- 服务器资源 ----------------
+METRICS = {"hist": [], "static": {}}   # 每 10 秒一个样本，保留最近 90 个（15 分钟），随心跳报给面板
+METRIC_EVERY = 10
+
+
+def _read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def default_iface():
+    """默认路由所在网卡（不算 docker 等虚拟网卡，避免流量重复计算）"""
+    for line in _read("/proc/net/route").splitlines()[1:]:
+        f = line.split()
+        if len(f) > 1 and f[1] == "00000000":
+            return f[0]
+    return ""
+
+
+def read_counters():
+    cpu = [int(x) for x in _read("/proc/stat").splitlines()[0].split()[1:]]
+    idle, total = cpu[3] + (cpu[4] if len(cpu) > 4 else 0), sum(cpu)
+    rx = tx = 0
+    want = default_iface()
+    for line in _read("/proc/net/dev").splitlines()[2:]:
+        name, _, rest = line.partition(":")
+        if name.strip() == want:
+            v = rest.split()
+            rx, tx = int(v[0]), int(v[8])
+    return idle, total, rx, tx
+
+
+def read_gauges():
+    mi = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in _read("/proc/meminfo").splitlines() if l.split()[1:2] and l.split()[1].isdigit()}
+    sock = " ".join(_read("/proc/net/sockstat").split("\n") + _read("/proc/net/sockstat6").split("\n"))
+    tcp = sum(int(x) for x in re.findall(r"TCP6?: inuse (\d+)", sock))
+    udp = sum(int(x) for x in re.findall(r"UDP6?: inuse (\d+)", sock))
+    du = shutil.disk_usage("/")
+    return {"mem_total": mi.get("MemTotal", 0), "mem_used": mi.get("MemTotal", 0) - mi.get("MemAvailable", 0),
+            "swap_total": mi.get("SwapTotal", 0), "swap_used": mi.get("SwapTotal", 0) - mi.get("SwapFree", 0),
+            "disk_total": du.total, "disk_used": du.used, "tcp": tcp, "udp": udp}
+
+
+def sampler():
+    prev = None
+    model = ""
+    try:
+        model = next((l.split(":", 1)[1].strip() for l in _read("/proc/cpuinfo").splitlines() if l.startswith("model name")), "")
+    except Exception:
+        pass
+    while True:
+        try:
+            now_, c = time.time(), read_counters()
+            g = read_gauges()
+            if prev:
+                dt = max(now_ - prev[0], 1)
+                d_idle, d_total = c[0] - prev[1][0], c[1] - prev[1][1]
+                pct = lambda u, t: round(u / t * 100, 1) if t else 0
+                METRICS["hist"] = (METRICS["hist"] + [{
+                    "t": int(now_), "cpu": pct(d_total - d_idle, d_total),
+                    "mem": pct(g["mem_used"], g["mem_total"]), "swap": pct(g["swap_used"], g["swap_total"]), "disk": pct(g["disk_used"], g["disk_total"]),
+                    "rx": max(0, int((c[2] - prev[1][2]) / dt)), "tx": max(0, int((c[3] - prev[1][3]) / dt)), "tcp": g["tcp"], "udp": g["udp"],
+                }])[-90:]
+            load = os.getloadavg()
+            METRICS["static"] = {**g, "cores": os.cpu_count() or 0, "model": model[:60], "load": [round(x, 2) for x in load],
+                                 "uptime": int(float(_read("/proc/uptime").split()[0]))}
+            prev = (now_, c)
+        except Exception as e:
+            log("资源采集出错：", e)
+        time.sleep(METRIC_EVERY)
+
+
 WAKE = threading.Event()      # 面板有新指令时由长轮询线程唤醒主循环，不用等满一次心跳
 
 
@@ -994,6 +1066,7 @@ def main():
     next_scan = 0 if not state.get("targets", {}).get("candidates") else time.time() + SCAN_EVERY
     log(f"NodePilot agent {VERSION} 启动，面板 {panel}")
     threading.Thread(target=waiter, args=(panel, token), daemon=True).start()
+    threading.Thread(target=sampler, daemon=True).start()
 
     while True:
         try:
@@ -1002,6 +1075,7 @@ def main():
                 state["public_ip"] = ip
             hello = {
                 "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(), "xray_stopped": bool(state.get("xray_stopped")),
+                "metrics": {"static": METRICS["static"], "hist": [[x["t"], x["cpu"], x["mem"], x["swap"], x["disk"], x["rx"], x["tx"], x["tcp"], x["udp"]] for x in METRICS["hist"]]},
                 "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
                 "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
                 "want_config": not state.get("routes"), "error": err,

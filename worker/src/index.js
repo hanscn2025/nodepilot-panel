@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.26.0";
+const PANEL_VERSION = "0.27.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -242,7 +242,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "12";
+const SCHEMA_V = "13";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -255,6 +255,7 @@ const ADD_COLS = [
   ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
   ["servers", "gp_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "xray_stopped INTEGER NOT NULL DEFAULT 0"],
+  ["servers", "metrics TEXT NOT NULL DEFAULT '{}'"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -401,6 +402,7 @@ async function state(env) {
     s.alerts = JSON.parse(s.alerts || "{}");
     s.target_info = JSON.parse(s.target_info || "{}");
     s.gp_info = JSON.parse(s.gp_info || "{}");
+    s.metrics = JSON.parse(s.metrics || "{}");
     s.today = day.filter((d) => d.server_id === s.id).reduce((a, d) => a + d.up + d.down, 0);
   }
   const tg = { configured: !!(await setting(env, "tg_token")), chat: (await setting(env, "tg_chat")) || "" };
@@ -1067,10 +1069,12 @@ async function agentHello(req, env, s) {
   const busy = new Set((Array.isArray(b.busy_ports) ? b.busy_ports : []).map(Number).filter(Number.isFinite));
   const pub = ip4.test(b.public_ip || "") ? b.public_ip : s.public_ip;
   const ipChanged = s.public_ip && pub && pub !== s.public_ip;
+  // 服务器资源（CPU、内存、网速、连接数，近 15 分钟）随心跳一起写，不额外占写入额度
+  const mt = b.metrics && typeof b.metrics === "object" ? JSON.stringify({ static: b.metrics.static || {}, hist: (Array.isArray(b.metrics.hist) ? b.metrics.hist : []).slice(-90) }) : null;
   await env.DB.prepare(`UPDATE servers SET last_seen=?, public_ip=?, agent_version=?, xray_version=?, xray_running=?,
-    applied_version=?, last_error=?, busy_ports=?, status=CASE WHEN status='new' THEN 'ok' ELSE status END WHERE id=?`)
+    applied_version=?, last_error=?, busy_ports=?, metrics=COALESCE(?, metrics), status=CASE WHEN status='new' THEN 'ok' ELSE status END WHERE id=?`)
     .bind(now(), pub, String(b.agent_version || ""), String(b.xray_version || ""), b.xray_running ? 1 : 0,
-      +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), s.id).run();
+      +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), mt && mt.length < 20000 ? mt : null, s.id).run();
   if (b.targets && typeof b.targets === "object") {
     const t = JSON.stringify(b.targets);   // agent 每次心跳都带，只有变了才写库（省 D1 写入额度）
     if (t.length < 8000 && t !== s.target_info) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
