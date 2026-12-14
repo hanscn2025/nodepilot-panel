@@ -301,6 +301,42 @@ test("服务器资源：随心跳保存，状态里能读到", async () => {
   assert.equal((await state()).servers[0].metrics.hist.length, 2, "老 agent 不带资源数据时保留上一次的");
 });
 
+test("用户节点范围：默认全部节点；指定后订阅和各节点配置只含所选节点；删除节点后自动去掉", async () => {
+  const r = await api("POST", "/api/servers", { name: "东京", cf_host: "n2.example.com" });
+  const id2 = r.data.id, tok2 = r.data.token;
+  await hello(tok2, { public_ip: "203.0.113.20" });
+  const s2 = (await state()).servers.find((x) => x.id === id2);
+  const re2 = s2.routes.find((x) => x.kind === "reality");
+  await hello(tok2, { public_ip: "203.0.113.20", applied_version: s2.version, keys: { [re2.id]: { pbk: "PBKsecond", sni: "www.intel.com" } } });
+  const uuids = async (tok, ip) => (await hello(tok, { public_ip: ip })).config.users.map((x) => x.uuid);
+
+  // 新建时指定节点；空数组不允许
+  assert.equal((await api("POST", "/api/users", { name: "只用东京", servers: [] })).status, 400);
+  const nu = await api("POST", "/api/users", { name: "只用东京", servers: [id2] });
+  const u3 = (await state()).users.find((x) => x.id === nu.data.id);
+  assert.deepEqual(u3.servers, [id2]);
+  assert.equal((await state()).users.find((x) => x.id === user.id).servers, null, "老用户默认全部节点");
+  let n = names((await sub(u3.sub_token, "v2ray")).data);
+  assert.ok(n.includes("东京-直连") && !n.some((x) => x.startsWith("洛杉矶")), "订阅只含所选节点");
+  assert.ok(names((await sub(user.sub_token, "v2ray")).data).includes("东京-直连"), "全部节点的用户自动包含新节点");
+  assert.ok(!(await uuids(srvToken, "203.0.113.10")).includes(u3.uuid), "未选的节点不下发这个用户");
+  assert.ok((await uuids(tok2, "203.0.113.20")).includes(u3.uuid));
+
+  // 编辑：改成全部节点、再改回指定
+  assert.equal((await api("PATCH", `/api/users/${u3.id}`, { servers: [] })).status, 400);
+  await api("PATCH", `/api/users/${u3.id}`, { servers: null });
+  assert.equal((await state()).users.find((x) => x.id === u3.id).servers, null);
+  assert.ok((await uuids(srvToken, "203.0.113.10")).includes(u3.uuid));
+  await api("PATCH", `/api/users/${u3.id}`, { servers: [id2] });
+
+  // 删除节点：从用户的节点范围里去掉
+  await api("DELETE", `/api/servers/${id2}`);
+  assert.deepEqual((await state()).users.find((x) => x.id === u3.id).servers, []);
+  n = names((await sub(u3.sub_token, "v2ray")).data);
+  assert.equal(n.length, 0, "节点都删了，订阅为空");
+  await api("DELETE", `/api/users/${u3.id}`);
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");

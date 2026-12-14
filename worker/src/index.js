@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.31.0";
+const PANEL_VERSION = "0.32.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -95,6 +95,9 @@ function parseSocks(str) {
 }
 const idList = (v) => [...new Set((Array.isArray(v) ? v : []).map(Number).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 200);
 const landFor = (l, uid) => JSON.parse(l.user_ids || "[]").includes(uid);
+// 用户能用哪些节点：server_ids 为空 = 全部节点（之后新加的节点也包含）；否则是节点 id 的 JSON 数组
+const userServers = (u) => (u.server_ids ? JSON.parse(u.server_ids) : null);
+const userOn = (u, sid) => { const l = userServers(u); return !l || l.includes(sid); };
 const relayFor = (r, uid) => !!r.all_users || JSON.parse(r.user_ids || "[]").includes(uid);
 // 中转入口：第三方填 "地址:端口"（域名或 IPv4）
 function parseEntry(str) {
@@ -242,7 +245,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "13";
+const SCHEMA_V = "14";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -256,6 +259,7 @@ const ADD_COLS = [
   ["servers", "gp_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "xray_stopped INTEGER NOT NULL DEFAULT 0"],
   ["servers", "metrics TEXT NOT NULL DEFAULT '{}'"],
+  ["users", "server_ids TEXT NOT NULL DEFAULT ''"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -378,9 +382,10 @@ async function state(env) {
   const servers = (await env.DB.prepare("SELECT * FROM servers ORDER BY id").all()).results;
   const routes = (await env.DB.prepare("SELECT * FROM routes ORDER BY id").all()).results;
   const ips = (await env.DB.prepare("SELECT * FROM cf_ips ORDER BY rank").all()).results;
-  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked FROM users ORDER BY id").all()).results;
+  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids FROM users ORDER BY id").all()).results;
   const day = (await env.DB.prepare("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?").bind(today()).all()).results;
   for (const u of users) {
+    u.servers = userServers(u); delete u.server_ids;
     u.today = day.filter((d) => d.user_id === u.id).reduce((a, d) => a + d.up + d.down, 0);
   }
   const events = (await env.DB.prepare("SELECT * FROM events ORDER BY id DESC LIMIT 40").all()).results;
@@ -592,6 +597,11 @@ async function admin(req, env, url) {
         env.DB.prepare("DELETE FROM relays WHERE server_id=? OR via_id=?").bind(id, id),
         env.DB.prepare("DELETE FROM servers WHERE id=?").bind(id),
       ]);
+      // 指定了节点范围的用户：去掉这个节点
+      for (const u of (await env.DB.prepare("SELECT id, server_ids FROM users WHERE server_ids!=''").all()).results) {
+        const l = JSON.parse(u.server_ids).filter((x) => x !== id);
+        await env.DB.prepare("UPDATE users SET server_ids=? WHERE id=?").bind(JSON.stringify(l), u.id).run();
+      }
       await event(env, null, `删除节点 #${id}`);
       return json({ ok: true });
     }
@@ -813,8 +823,10 @@ async function admin(req, env, url) {
   if (p === "/api/users" && m === "POST") {
     const name = String(body.name || "").trim().slice(0, 40);
     if (!name) return bad("请填写名称");
-    const ins = await env.DB.prepare("INSERT INTO users (name, uuid, sub_token, created_at) VALUES (?,?,?,?)")
-      .bind(name, crypto.randomUUID(), rand(24), now()).run();
+    const sv = serverScope(body.servers);
+    if (sv === false) return bad("至少选择一个节点");
+    const ins = await env.DB.prepare("INSERT INTO users (name, uuid, sub_token, created_at, server_ids) VALUES (?,?,?,?,?)")
+      .bind(name, crypto.randomUUID(), rand(24), now(), sv).run();
     await bumpAll(env);
     return json({ ok: true, id: ins.meta.last_row_id });
   }
@@ -829,6 +841,11 @@ async function admin(req, env, url) {
       }
       if (body.expire_at != null) await env.DB.prepare("UPDATE users SET expire_at=? WHERE id=?").bind(Math.max(0, +body.expire_at || 0), id).run();
       if (body.reset_traffic) await env.DB.prepare("UPDATE users SET up=0, down=0 WHERE id=?").bind(id).run();
+      if (body.servers !== undefined) {
+        const sv = serverScope(body.servers);
+        if (sv === false) return bad("至少选择一个节点");
+        await env.DB.prepare("UPDATE users SET server_ids=? WHERE id=?").bind(sv, id).run();
+      }
       if (Array.isArray(body.lands)) {          // 这个用户能用哪些落地：改各落地的 user_ids
         const want = new Set(idList(body.lands));
         for (const l of (await env.DB.prepare("SELECT id, user_ids FROM landings").all()).results) {
@@ -986,6 +1003,13 @@ async function admin(req, env, url) {
     return json({ ok: true });
   }
   return bad("not found", 404);
+}
+
+// 请求里的节点范围：null = 全部节点（存 ''）；数组 = 指定节点（空数组不允许，返回 false）
+function serverScope(v) {
+  if (v === null || v === undefined || v === "all") return "";
+  const ids = idList(v);
+  return ids.length ? JSON.stringify(ids) : false;
 }
 
 async function bumpAll(env) {
@@ -1161,7 +1185,8 @@ async function agentHello(req, env, s) {
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
   if ((+b.applied_version || 0) !== cur.version || b.want_config) {
     const routes = (await env.DB.prepare("SELECT id, kind, port, params FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
-    const all = (await env.DB.prepare("SELECT id, name, uuid FROM users WHERE enabled=1 AND blocked=''").all()).results;
+    const all = (await env.DB.prepare("SELECT id, name, uuid, server_ids FROM users WHERE enabled=1 AND blocked=''").all()).results
+      .filter((u) => userOn(u, s.id)).map(({ server_ids, ...u }) => u);
     const users = [...all];
     const srv = await env.DB.prepare("SELECT cf_host, target_extra FROM servers WHERE id=?").bind(s.id).first();
     const lands = (await env.DB.prepare("SELECT id, host, port, user, pass, salt, user_ids FROM landings WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
@@ -1317,6 +1342,7 @@ async function nodeList(env, u) {
   const servers = (await env.DB.prepare("SELECT * FROM servers WHERE status!='new' ORDER BY id").all()).results;
   const head = [], tail = [];
   for (const s of servers) {
+    if (!userOn(u, s.id)) continue;
     const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
     const by = (k) => routes.find((r) => r.kind === k);
     const re = by("reality"), hy = by("hy2"), cf = by("cf"), ws = by("cfws"), ssr = by("ss");

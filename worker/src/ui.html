@@ -1315,7 +1315,8 @@ function pageUsers() {
     h("thead", {}, h("tr", {}, h("th", {}, "操作"), h("th", {}, "启用"), h("th", {}, "用户"), h("th", { class: "hide-m" }, "状态"), h("th", { class: "hide-t" }, "附加线路"), h("th", {}, "流量"), h("th", { class: "hide-m" }, "到期"))),
     h("tbody", {}, S.users.map((u) => {
       const [stT, sc] = userState(u), used = usedOf(u), pct = u.quota ? Math.min(100, used / u.quota * 100) : 0, left = daysLeft(u);
-      const nr = rels.filter((r) => !r.all_users && r.user_ids.includes(u.id)).length, nl = lands.filter((l) => l.user_ids.includes(u.id)).length;
+      const on = (sid) => !u.servers || u.servers.includes(sid);
+      const nr = rels.filter((r) => !r.all_users && r.user_ids.includes(u.id) && on(r.landing.id)).length, nl = lands.filter((l) => l.user_ids.includes(u.id) && on(l.server_id)).length;
       const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
       return h("tr", { class: "go", "data-q": u.name.toLowerCase(), onclick: () => goHash(userHref(u.id)) },
         h("td", { class: "ops" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:2px" },
@@ -1327,7 +1328,7 @@ function pageUsers() {
         h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "avatar" }, (u.name || "?").slice(0, 1).toUpperCase()),
           h("div", {}, h("a", { class: "lk", href: userHref(u.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, u.name), h("div", { class: "mute sm nowrap" }, `今日 ${fmtBytes(u.today)}`)))),
         h("td", { class: "hide-m" }, pill(sc, stT)),
-        h("td", { class: "hide-t" }, nr || nl ? [nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-t" }, u.servers || nr || nl ? [u.servers ? h("span", { class: "tag" }, `节点 ${u.servers.length}`) : null, nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
         h("td", {}, h("div", { class: "nowrap" }, fmtBytes(used), h("span", { class: "mute" }, u.quota ? ` / ${fmtBytes(u.quota)}` : " / ∞")),
           h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${u.quota ? pct : 0}%` }))),
         h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag" }, "长期有效")));
@@ -1396,9 +1397,16 @@ function pageUser(u) {
   return h("div", { class: "cols-u" }, subCard, h("div", { class: "stack" }, useCard, accessCard(u)));
 }
 
-// 这个用户订阅里有哪些节点：节点本身所有人都有；指定用户的加速线路和出口代理可以逐个开关
+// 这个用户订阅里有哪些节点：节点逐个开关（全部节点时包含之后新加的）；指定用户的加速线路和出口代理也逐个开关
 function accessCard(u) {
-  const rels = allRelays(), lands = allLands();
+  const on = (sid) => !u.servers || u.servers.includes(sid);
+  const rels = allRelays().filter((r) => on(r.landing.id)), lands = allLands().filter((l) => on(l.server_id));
+  const setNode = async (sid) => {
+    const cur = u.servers || S.servers.map((s) => s.id);
+    const next = cur.includes(sid) ? cur.filter((x) => x !== sid) : [...cur, sid];
+    if (!next.length) return toast("至少保留一个节点");
+    await api("PATCH", `/api/users/${u.id}`, { servers: next }); await refresh();
+  };
   const save = async (kind, id, on) => {
     const cur = kind === "r" ? rels.filter((r) => !r.all_users && r.user_ids.includes(u.id)).map((r) => r.id) : lands.filter((l) => l.user_ids.includes(u.id)).map((l) => l.id);
     const next = on ? [...cur, id] : cur.filter((x) => x !== id);
@@ -1406,18 +1414,36 @@ function accessCard(u) {
   };
   const rows = [
     ...S.servers.filter((s) => s.status !== "new").map((s) => { const SH = { reality: "直连", hy2: "UDP 直连", cf: "CDN", cfws: "CDN" }, k = s.routes.filter((r) => r.enabled && SH[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host)).map((r) => SH[r.kind]);
-      return kv(h("span", {}, s.name, h("small", {}, [...new Set(k)].join(" + ") || "无可用线路")), h("span", { class: "faint sm" }, "所有用户")); }),
+      return kv(h("span", {}, s.name, h("small", {}, [...new Set(k)].join(" + ") || "无可用线路")), sw(on(s.id), () => setNode(s.id))); }),
     ...rels.map((r) => kv(h("span", {}, `${r.landing.name}-${r.name}`, h("small", {}, "加速线路" + (r.sub_url ? " · 仅 Clash" : ""))),
       r.all_users ? h("span", { class: "faint sm" }, "所有用户") : sw(r.user_ids.includes(u.id), () => save("r", r.id, !r.user_ids.includes(u.id))))),
     ...lands.map((l) => kv(h("span", {}, l.name, h("small", {}, "出口代理")), sw(l.user_ids.includes(u.id), () => save("l", l.id, !l.user_ids.includes(u.id))))),
   ];
-  return card("可用线路", h("span", { class: "mute sm" }, "订阅中出现的节点"), rows.length ? h("div", { class: "card-b list" }, rows) : h("div", { class: "empty" }, "还没有节点"));
+  return card("可用线路", h("span", { class: "mute sm" }, u.servers ? `指定 ${u.servers.length} 个节点` : "全部节点"), rows.length ? h("div", { class: "card-b list" }, rows) : h("div", { class: "empty" }, "还没有节点"));
+}
+
+// 用户的可用节点：全部节点（含之后新加的）/ 指定节点
+function nodeScope(cur) {
+  let mode = cur ? "some" : "all";
+  const cbs = S.servers.map((s) => [s.id, ...cb(cur ? cur.includes(s.id) : false, s.name)]);
+  const box = h("div", { class: "field" });
+  const draw = () => box.replaceChildren(h("span", {}, "可用节点"),
+    h("div", { class: "seg" }, [["all", "全部节点"], ["some", "指定节点"]].map(([k, t]) => h("button", { type: "button", class: k === mode ? "on" : "", onclick: () => { mode = k; draw(); } }, t))),
+    mode === "some" ? h("div", { style: "margin-top:4px" }, cbs.length ? cbs.map((x) => x[2]) : h("small", {}, "还没有节点")) : h("small", {}, "包含之后添加的节点"));
+  draw();
+  return [box, () => {
+    if (mode === "all") return null;
+    const ids = cbs.filter((x) => x[1].checked).map((x) => x[0]);
+    if (!ids.length) throw new Error("至少选择一个节点");
+    return ids;
+  }];
 }
 
 function addUser() {
   const name = h("input", { placeholder: "张三" });
-  dialog("新建用户", field("用户名称", name), [["取消"], ["创建", async () => {
-    const d = await api("POST", "/api/users", { name: name.value }); await refresh();
+  const [scopeEl, scope] = nodeScope(null);
+  dialog("新建用户", h("div", {}, field("用户名称", name), scopeEl), [["取消"], ["创建", async () => {
+    const d = await api("POST", "/api/users", { name: name.value, servers: scope() }); await refresh();
     if (d.id) { goHash(userHref(d.id)); setTimeout(() => { const u = S.users.find((x) => x.id === d.id); if (u) shareDialog(u); }, 50); }
   }, "pri"]]);
   setTimeout(() => name.focus(), 50);
@@ -1428,15 +1454,16 @@ function editUser(u) {
   const quota = h("input", { type: "number", min: 0, step: 1, value: u.quota ? Math.round(u.quota / 1024 ** 3) : "", placeholder: "不限" });
   const exp = h("input", { type: "date", value: u.expire_at ? new Date(u.expire_at + 8 * 3600e3).toISOString().slice(0, 10) : "" });
   const [reset, resetRow] = cb(false, `清零已用流量（当前 ${fmtBytes(usedOf(u))}）`);
+  const [scopeEl, scope] = nodeScope(u.servers);
   dialog(`编辑用户 · ${u.name}`, h("div", {},
-    field("用户名称", name),
+    field("用户名称", name), scopeEl,
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { class: "sp" }, field("流量限额（GB）", quota, "留空表示不限")),
       h("div", { class: "sp" }, field("到期日", exp, "当天 24:00 到期，留空表示长期"))),
     resetRow),
     [["取消"], ["保存", async () => {
       const e = exp.value ? new Date(exp.value + "T23:59:59+08:00").getTime() : 0;
-      await api("PATCH", `/api/users/${u.id}`, { name: name.value, quota_gb: +quota.value || 0, expire_at: e, reset_traffic: reset.checked });
+      await api("PATCH", `/api/users/${u.id}`, { name: name.value, servers: scope(), quota_gb: +quota.value || 0, expire_at: e, reset_traffic: reset.checked });
       await refresh(); toast("已保存");
     }, "pri"]]);
 }

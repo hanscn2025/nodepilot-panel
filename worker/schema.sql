@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS users (
   down INTEGER NOT NULL DEFAULT 0,
   quota INTEGER NOT NULL DEFAULT 0,      -- 字节，0 = 不限
   expire_at INTEGER NOT NULL DEFAULT 0,  -- 毫秒时间戳，0 = 不限
-  blocked TEXT NOT NULL DEFAULT ''       -- '' / quota / expired
+  blocked TEXT NOT NULL DEFAULT '',      -- '' / quota / expired
+  server_ids TEXT NOT NULL DEFAULT ''    -- '' = 全部节点；否则节点 id 的 JSON 数组
 );
 
 CREATE TABLE IF NOT EXISTS checks (
