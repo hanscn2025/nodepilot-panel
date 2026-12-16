@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.32.0";
+const PANEL_VERSION = "0.33.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -1206,6 +1206,8 @@ async function agentHello(req, env, s) {
 
 function portVerdict(x) {
   if (!x.in_tot || x.in_ok * 2 < x.in_tot) return "closed";
+  // 国内大多能连上端口、但多数握手失败：回程被丢包（换端口没用，按 IP 受限处理）
+  if (x.cn_tcp != null && x.cn_tot && x.cn_ok * 2 < x.cn_tot && x.cn_tcp * 2 >= x.cn_tot) return "throttled";
   if (x.cn_tot && x.cn_ok * 5 <= x.cn_tot) return "blocked";
   if (x.cn_tot && x.cn_ok * 2 < x.cn_tot) return "partial";
   return "ok";
@@ -1227,6 +1229,8 @@ async function agentCheck(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const res = (Array.isArray(b.results) ? b.results : []).slice(0, 10).map((x) => ({
     port: +x.port, cn_ok: +x.cn_ok || 0, cn_tot: +x.cn_tot || 0, in_ok: +x.in_ok || 0, in_tot: +x.in_tot || 0,
+    // agent ≥0.23.0：直连端口的国内结果是握手测试，cn_ok=握手成功、cn_tcp=能连上端口
+    ...(x.cn_tcp != null ? { cn_tcp: Math.max(0, +x.cn_tcp || 0) } : {}),
     // 按运营商的直连测试结果：{"电信": [可达, 总数], ...}
     isp: Object.fromEntries(Object.entries(x.isp && typeof x.isp === "object" ? x.isp : {}).filter(([k, v]) => ["电信", "联通", "移动", "其他"].includes(k) && Array.isArray(v))
       .map(([k, v]) => [k, [Math.max(0, +v[0] || 0), Math.max(0, +v[1] || 0)]])),
@@ -1239,7 +1243,8 @@ async function agentCheck(req, env, s) {
 
   let verdict = "unknown";
   if (!ctrlBad && rr && ssh) {
-    if (rr.verdict === "blocked" && ssh.verdict === "blocked") verdict = "ip_blocked";
+    if (rr.verdict === "throttled") verdict = "throttled";
+    else if (rr.verdict === "blocked" && ssh.verdict === "blocked") verdict = "ip_blocked";
     else if (rr.verdict === "blocked") verdict = "port_blocked";
     else if (rr.verdict === "ok" || rr.verdict === "partial") verdict = ssh.verdict === "blocked" ? "ip_blocked" : "ok";
   }
@@ -1250,17 +1255,19 @@ async function agentCheck(req, env, s) {
   if (verdict === "port_blocked") {
     await rotateReality(env, s, "检测到直连端口被封，自动换端口", ["reality"], true);
     await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
-  } else if (verdict === "ip_blocked") {
+  } else if (verdict === "ip_blocked" || verdict === "throttled") {
     if (prev !== "ip_blocked") {
       await env.DB.prepare("UPDATE servers SET status='ip_blocked', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
-      await event(env, s.id, "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
+      await event(env, s.id, verdict === "throttled"
+        ? `直连握手测试失败（国内 ${rr.cn_tcp}/${rr.cn_tot} 能连上端口，只有 ${rr.cn_ok} 个完成握手，回程被丢包），订阅已切到 CDN 线路。换端口无效，可到服务商后台更换 IP`
+        : "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
     } else await env.DB.prepare("UPDATE servers SET ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (verdict === "ok") {
     if (prev === "ip_blocked") {
       const streak = s.ok_streak + 1;
       if (streak >= 2) {
         await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
-        await event(env, s.id, "IP 已恢复（连续 2 次检测正常），订阅恢复直连线路", true);
+        await event(env, s.id, "直连已恢复（连续 2 次检测正常），订阅恢复直连线路", true);
       } else await env.DB.prepare("UPDATE servers SET ok_streak=? WHERE id=?").bind(streak, s.id).run();
     } else if (prev !== "ok") await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (rr && rr.verdict === "closed") {

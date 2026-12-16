@@ -217,6 +217,21 @@ class IspTest(unittest.TestCase):
         self.assertEqual(agent.isp_stats(d), {"电信": [1, 2], "联通": [1, 1], "移动": [1, 1]}, "按 ASN 归到三家运营商，未完成的不算")
 
 
+    def test_https_stats(self):
+        # 107 实测的样子：电信握手正常，联通握手 5 秒，移动连上端口但握手超时
+        d = {"results": [
+            {"probe": {"asn": 4134}, "result": {"status": "finished", "timings": {"tcp": 163, "tls": 398}}},
+            {"probe": {"asn": 4134}, "result": {"status": "finished", "timings": {"tcp": 153, "tls": 175}}},
+            {"probe": {"asn": 4837}, "result": {"status": "finished", "timings": {"tcp": 180, "tls": 5194}}},
+            {"probe": {"asn": 9808}, "result": {"status": "failed", "timings": {"tcp": 187, "tls": None}}},
+            {"probe": {"asn": 9808}, "result": {"status": "failed", "timings": {"tcp": None, "tls": None}}},
+            {"probe": {"asn": 9808}, "result": {"status": "offline"}},
+        ]}
+        ok, tcp, tot, isp = agent.https_stats(d)
+        self.assertEqual((ok, tcp, tot), (2, 4, 5), "握手 3 秒内才算成功；失败的也计入总数；探针离线不算")
+        self.assertEqual(isp, {"电信": [2, 2], "联通": [0, 1], "移动": [0, 2]})
+
+
 class XrayUpgradeTest(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()

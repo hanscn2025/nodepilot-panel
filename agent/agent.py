@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import concurrent.futures, hashlib, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.22.0"
+VERSION = "0.23.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -705,6 +705,15 @@ def gp_start(target, port, locations):
     return json.loads(b).get("id") if st in (200, 202) else None
 
 
+def gp_start_https(target, port, locations, host):
+    """直连握手测试：探针对直连端口发 HTTPS 请求。Reality 会把它转给目标站，
+    能完成 TLS 握手说明服务器发回国内的数据也能到（只测 TCP 测不出回程被丢包）"""
+    st, b = http("POST", GP, {"type": "http", "target": target, "locations": locations,
+                              "measurementOptions": {"protocol": "HTTPS", "port": port,
+                                                     "request": {"method": "HEAD", "host": host, "path": "/"}}}, gp_hdr())
+    return json.loads(b).get("id") if st in (200, 202) else None
+
+
 def gp_result(mid, kind="ping"):
     for _ in range(30):
         st, b = http("GET", f"{GP}/{mid}", headers=gp_hdr())
@@ -738,6 +747,28 @@ def isp_stats(d):
     return out
 
 
+TLS_MAX = 3000      # 握手超过 3 秒按不可用算（回程丢包时握手要重传好几次）
+
+
+def https_stats(d):
+    """直连握手测试结果：(握手成功, 能连上端口, 总数, {"电信": [握手成功, 总数], ...})"""
+    ok = tcp = tot = 0
+    isp = {}
+    for r in (d or {}).get("results", []):
+        x = r.get("result", {})
+        if x.get("status") not in ("finished", "failed"):
+            continue
+        t = x.get("timings") or {}
+        good = x.get("status") == "finished" and t.get("tls") is not None and t["tls"] <= TLS_MAX
+        tot += 1
+        ok += good
+        tcp += t.get("tcp") is not None
+        e = isp.setdefault(ISP.get(r.get("probe", {}).get("asn"), "其他"), [0, 0])
+        e[0] += good
+        e[1] += 1
+    return ok, tcp, tot, isp
+
+
 def ping_stats(d):
     ok = tot = 0
     for r in (d or {}).get("results", []):
@@ -763,8 +794,12 @@ def do_check(panel, token, state, ip):
     ports = [22, reality["port"]]
     ctrl = gp_start("www.baidu.com", 443, [{"country": "CN", "limit": 10}])
     # 按运营商挑不到足够探针时，退回到不分运营商的国内探针
+    rport = reality["port"]
+    sni = (state.get("keys", {}).get(str(reality.get("id"))) or {}).get("sni") or "www.microsoft.com"
     cn_start = lambda p: gp_start(ip, p, cn) or gp_start(ip, p, [{"country": "CN", "limit": 10}])
-    ids = {p: (cn_start(p), gp_start(ip, p, intl)) for p in ports}
+    # 直连端口在国内用握手测试（能测出“连得上但数据回不来”），22 端口和海外仍用 TCP 连接测试
+    cn_tls = lambda: gp_start_https(ip, rport, cn, sni) or gp_start_https(ip, rport, [{"country": "CN", "limit": 10}], sni)
+    ids = {p: (cn_tls() if p == rport else cn_start(p), gp_start(ip, p, intl)) for p in ports}
     if not ctrl or not all(a and b for a, b in ids.values()):
         log(f"被墙检测：Globalping 拒绝了请求（可能额度用完），{GP_RETRY // 60} 分钟后再试")
         GP_STAT["low_at"] = int(time.time())
@@ -773,13 +808,18 @@ def do_check(panel, token, state, ip):
     results = []
     for p, (a, b) in ids.items():
         da = gp_result(a)
-        cn_ok, cn_tot = ping_stats(da)
         in_ok, in_tot = ping_stats(gp_result(b))
-        results.append({"port": p, "cn_ok": cn_ok, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot, "isp": isp_stats(da)})
+        if p == rport:
+            cn_ok, cn_tcp, cn_tot, isp = https_stats(da)
+            results.append({"port": p, "cn_ok": cn_ok, "cn_tcp": cn_tcp, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot, "isp": isp})
+        else:
+            cn_ok, cn_tot = ping_stats(da)
+            results.append({"port": p, "cn_ok": cn_ok, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot, "isp": isp_stats(da)})
     st, b = http("POST", panel + "/api/agent/check", {"results": results, "ctrl_ok": c_ok, "ctrl_tot": c_tot},
                  {"authorization": "Bearer " + token})
     v = json.loads(b).get("verdict") if st == 200 else f"上报失败 {st}"
-    log("被墙检测：", " ".join(f"{x['port']}:国内{x['cn_ok']}/{x['cn_tot']} 海外{x['in_ok']}/{x['in_tot']}" for x in results), "→", v)
+    log("被墙检测：", " ".join(f"{x['port']}:国内{x['cn_ok']}/{x['cn_tot']}" + (f"(能连上{x['cn_tcp']})" if "cn_tcp" in x else "")
+                            + f" 海外{x['in_ok']}/{x['in_tot']}" for x in results), "→", v)
     return True
 
 

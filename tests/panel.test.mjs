@@ -148,6 +148,23 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
+test("握手失败：能连上端口但握手失败按 IP 受限处理，不换端口；恢复后直连回来", async () => {
+  const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
+  const check = (ok, tcp) => call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port, cn_ok: ok, cn_tcp: tcp, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
+  assert.equal((await check(3, 10)).data.verdict, "throttled");
+  const s2 = (await state()).servers[0];
+  assert.equal(s2.status, "ip_blocked");
+  assert.equal(s2.routes.find((x) => x.kind === "reality").port, port, "回程丢包换端口没用，不换");
+  assert.equal(s2.checks[0].detail.find((x) => x.port === port).cn_tcp, 10);
+  assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("洛杉矶-直连"));
+  assert.equal((await check(2, 2)).data.verdict, "port_blocked", "连端口都连不上才是端口受限");
+  await check(9, 10); await check(9, 10);
+  const s3 = (await state()).servers[0];
+  assert.equal(s3.status, "ok");
+  assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
+});
+
 test("直连测试按运营商保存：电信 / 联通 / 移动分开，非法字段丢弃", async () => {
   const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
   const isp = { "电信": [4, 4], "联通": [2, 3], "移动": [3, 3], "黑客": [1, 1] };

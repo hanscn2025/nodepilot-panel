@@ -548,7 +548,7 @@ $("#loginForm").addEventListener("submit", async (e) => {
 
 /* ---------- 状态定义 ---------- */
 const NODE_ST = { new: ["待安装", "idle"], ok: ["运行正常", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"] };
-const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], unknown: ["结果不确定", "idle"] };
+const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], throttled: ["握手失败", "bad"], unknown: ["结果不确定", "idle"] };
 const PROTO = {
   reality: ["直连线路", "VLESS Reality", "主力线路，速度最快"],
   hy2: ["UDP 直连", "Hysteria2", "部分网络更快，但更容易被识别"],
@@ -754,7 +754,7 @@ const SEV_IC = { bad: "alert", warn: "gauge", info: "info" };
 // 节点状态表：概览和节点页共用，点一行进入节点详情
 function nodeTableOv() {
   return h("div", { class: "tw" }, h("table", { class: "ut" },
-    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针连接直连端口的结果（每小时一次）" }, "直连测试"),
+    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针经直连端口完成握手的结果（每小时一次）" }, "直连测试"),
       h("th", { class: "hide-t" }, "CPU"), h("th", { class: "hide-t" }, "内存"), h("th", { class: "hide-m" }, "实时网速"), h("th", { class: "hide-m" }, "今日流量"), h("th", { class: "hide-t" }, "心跳"))),
     h("tbody", {}, S.servers.map((s) => {
       const [ct, cc] = nodeSt(s), rc = online(s) ? reach(s) : null, last = online(s) ? (s.metrics?.hist || []).at(-1) : null;
@@ -774,7 +774,7 @@ const usage = (v) => v == null ? h("span", { class: "mute" }, "—") : h("div", 
 function nodeTable(full) {
   if (full === "ov") return nodeTableOv();
   return h("div", { class: "tw" }, h("table", { class: "ut" },
-    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针连接直连端口的结果（每小时一次）" }, "直连测试"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
+    h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针经直连端口完成握手的结果（每小时一次）" }, "直连测试"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
       h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, full ? h("th", { class: "hide-t" }, "Agent") : null, h("th", { class: "hide-m" }, "心跳"))),
     h("tbody", {}, S.servers.map((s) => {
       const [ct, cc] = nodeSt(s), ip = cfIps(s).find((x) => x.ms), rc = online(s) ? reach(s) : null;
@@ -970,7 +970,7 @@ function nodeOverview(s) {
   const health = h("div", { class: "card nh" },
     h("div", {}, h("div", { class: "lbl" }, ic("signal"), "国内直连测试"),
       h("div", { class: "big" }, d && d.cn_tot ? [String(Math.round(d.cn_ok / d.cn_tot * 100)), h("small", {}, "% 可达")] : "—"),
-      h("div", { class: "mute sm" }, last && d?.cn_tot ? `电信、联通、移动探针 ${d.cn_ok}/${d.cn_tot} 可达 · ${ago(last.at)}` : "等待第一次检测"),
+      h("div", { class: "mute sm" }, last && d?.cn_tot ? `电信、联通、移动探针 ${d.cn_ok}/${d.cn_tot} ${d.cn_tcp != null ? "完成握手" : "可达"} · ${ago(last.at)}` : "等待第一次检测"),
       d && ispList(d).length ? h("div", { class: "isp-rows" }, ispList(d).map(([k, o, t]) => h("div", { class: "li sm" }, h("span", { class: "k row", style: "gap:8px" }, h("span", { class: "dot " + ispCls(o, t) }), k), h("span", { class: "v mono" }, `${o}/${t}`)))) : null,
       h("div", { class: "cbars" }, Array.from({ length: 24 }, (_, i) => { const c = checks[i - (24 - checks.length)]; return h("i", { class: c ? cls(c) : "", title: c ? `${fmtTime(c.at)} ${(VERDICT[c.verdict] || [c.verdict])[0]}` : "" }); })),
       h("div", { class: "axis" }, h("span", {}, "最近 24 次"), h("span", {}, "现在"))),
