@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.33.1";
+const PANEL_VERSION = "0.34.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -874,6 +874,14 @@ async function admin(req, env, url) {
       await bumpAll(env);
       return json({ ok: true });
     }
+  }
+  if ((r = p.match(/^\/api\/users\/(\d+)\/preview$/)) && m === "GET") {
+    // 订阅内容预览：这个用户的订阅里会出现哪些节点（同名的 XHTTP / WebSocket 只算一个）
+    const u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(+r[1]).first();
+    if (!u) return bad("没有这个用户", 404);
+    const seen = new Set(), nodes = [];
+    for (const n of await nodeList(env, u)) if (!seen.has(n.name)) { seen.add(n.name); nodes.push({ name: n.name, clash: n.t === "chain" }); }
+    return json({ nodes });
   }
   if ((r = p.match(/^\/api\/users\/(\d+)\/reset$/)) && m === "POST") {
     // 换订阅地址和 UUID：旧链接、旧节点全部失效

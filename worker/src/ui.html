@@ -279,6 +279,10 @@ select{appearance:auto}
 .nh>div{padding:16px 20px;border-right:1px solid var(--line);min-width:0}.nh>div:last-child{border-right:0}
 .lbl{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin-bottom:10px}
 .lbl svg{width:15px;height:15px;color:var(--fg2)}
+.subprev{border-top:1px solid var(--line);padding:12px 20px 14px}.subprev:empty{display:none}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{font-size:12px;padding:2px 8px;border:1px solid var(--tag-bd);background:var(--tag-bg);border-radius:4px;color:var(--tag-t)}.chip small{margin-left:6px;color:var(--mute)}
+.dir{margin-left:10px;font-size:12.5px;font-weight:400;color:var(--mute)}
 .isps{display:inline-flex;gap:12px;white-space:nowrap}.isp{display:inline-flex;align-items:center;gap:6px}
 .isp-rows{margin-top:10px;display:flex;flex-direction:column;gap:4px}
 .big{font-size:28px;font-weight:600;line-height:1.3;color:var(--strong)}
@@ -552,9 +556,9 @@ const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"
 const PROTO = {
   reality: ["直连线路", "VLESS Reality", "主力线路，速度最快"],
   hy2: ["UDP 直连", "Hysteria2", "部分网络更快，但更容易被识别"],
-  cf: ["CDN 线路", "XHTTP", "直连受限时自动使用"],
+  cf: ["CDN 线路", "XHTTP · WebSocket", "直连受限时自动使用"],
   cfws: ["CDN 线路", "WebSocket", "直连受限时自动使用（Clash / sing-box）"],
-  ss: ["链式落地", "Shadowsocks", "给机场节点做链式代理用，不进订阅"],
+  ss: ["机场链式落地", "Shadowsocks", "让机场节点经本节点出去，不进订阅"],
 };
 const online = (s) => s.last_seen && S.now - s.last_seen < 150000;   // 心跳每 60 秒一次，允许漏一次
 const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
@@ -569,7 +573,9 @@ function relayStatus(r, s) {
   if (r.sub_url) return r.info.ok ? [`${r.info.matched} 个节点`, "ok"] : [r.info.err || "不可用", "bad"];
   return r.info.ok ? [`${r.info.ms} ms`, "ok"] : [r.info.err || "不可达", "bad"];
 }
-const relayUsers = (r) => r.all_users ? "全部用户" : S.users.filter((u) => r.user_ids.includes(u.id)).map((u) => u.name).join("、") || "未分配";
+// 可用用户（只读；在用户详情里设置）：null = 全部用户
+const userLinks = (ids) => { if (!ids) return "全部用户"; const us = S.users.filter((u) => ids.includes(u.id));
+  return us.length ? us.flatMap((u, i) => [i ? "、" : null, h("a", { class: "lk", href: userHref(u.id) }, u.name)]).filter(Boolean) : "未开启"; };
 function relayPill(r) { const [t, c] = relayStatus(r, r.landing); return pill(c, t); }
 const allLands = () => S.servers.flatMap((s) => s.landings.map((l) => ({ ...l, label: `${s.name} · ${l.name}` })));
 const userLands = (u) => allLands().filter((l) => l.user_ids.includes(u.id));
@@ -780,7 +786,7 @@ function nodeTable(full) {
   if (full === "ov") return nodeTableOv();
   return h("div", { class: "tw" }, h("table", { class: "ut" },
     h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "状态"), h("th", { class: "hide-m", title: "国内电信、联通、移动探针经直连端口完成握手的结果（每小时一次）" }, "直连测试"), h("th", { class: "hide-m" }, "当前线路"), full ? h("th", { class: "hide-t" }, "线路") : null,
-      h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, full ? h("th", { class: "hide-t" }, "Agent") : null, h("th", { class: "hide-m" }, "心跳"))),
+      h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, h("th", { class: "hide-m" }, "心跳"))),
     h("tbody", {}, S.servers.map((s) => {
       const [ct, cc] = nodeSt(s), ip = cfIps(s).find((x) => x.ms), rc = online(s) ? reach(s) : null;
       const lines = s.routes.filter((r) => r.enabled && LINE_TAG[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host));
@@ -789,11 +795,10 @@ function nodeTable(full) {
         h("td", {}, pill(cc, ct)),
         h("td", { class: "hide-m", title: rc ? `国内 ${rc.ok}/${rc.tot} 个探针可达 · ${ago(rc.at)}` : "" }, rc ? ispCell(s.checks[0].detail.find((x) => x.port !== 22) || s.checks[0].detail[0]) : h("span", { class: "mute" }, "—")),
         h("td", { class: "hide-m" }, curLine(s)),
-        full ? h("td", { class: "hide-t" }, lines.length ? lines.map((r) => h("span", { class: "tag " + LINE_TAG[r.kind][1] }, LINE_TAG[r.kind][0])) : h("span", { class: "mute" }, "—")) : null,
+        full ? h("td", { class: "hide-t" }, lines.length ? lines.map((r) => h("span", { class: "tag" }, LINE_TAG[r.kind][0])) : h("span", { class: "mute" }, "—")) : null,
         h("td", { class: "hide-t mono " + (ip ? msCls(ip.ms) : "mute") }, ip ? `${ip.ms} ms` : "—"),
         h("td", { class: "hide-m nowrap" }, fmtBytes(s.today)),
         full ? h("td", { class: "hide-t nowrap" }, fmtBytes(s.month || 0)) : null,
-        full ? h("td", { class: "hide-t mono" }, s.agent_version || "—", agentOld(s) ? h("span", { class: "tag", style: "margin-left:6px" }, "可升级") : null) : null,
         h("td", { class: "hide-m mute nowrap" }, s.status === "new" ? "—" : ago(s.last_seen)));
     }))));
 }
@@ -851,12 +856,10 @@ function overviewBar(att) {
   const tb = (label, icon, fn, cls) => h("button", { class: "tbtn " + (cls || ""), onclick: fn }, ic(icon), label);
   return h("div", { class: "xbar" },
     h("a", { class: "xstat " + st[1], href: att.length ? "#att" : href("nodes") }, h("span", { class: "dot " + st[1] }), st[0], h("span", { class: "mono" }, `${on}/${S.servers.length} 节点在线`)),
-    h("span", { class: "mono faint sm" }, `NodePilot v${S.ver.panel}`),
     S.ver.latest && verLt(S.ver.panel, S.ver.latest) ? h("a", { class: "tag org", href: href("settings", "update") }, `可更新到 v${S.ver.latest}`) : null,
     h("span", { class: "sp" }),
     tb("添加节点", "plus", addNode, "out"), tb("新建用户", "users", addUser),
-    h("span", { class: "vsep" }),
-    tb("活动", "activity", () => go("logs")), tb("更新", "up", () => go("settings", "update")));
+    h("span", { class: "vsep" }), tb("更新", "up", () => go("settings", "update")));
 }
 function pageOverview() {
   const att = attention(), guide = onboarding();
@@ -916,7 +919,7 @@ function searchBox(ph, tbl) {
   return h("label", { class: "search" }, ic("search"), h("input", { placeholder: ph, oninput: (e) => { const q = e.target.value.trim().toLowerCase();
     tbl.querySelectorAll("tbody tr").forEach((tr) => { tr.style.display = !q || (tr.dataset.q || "").includes(q) ? "" : "none"; }); } }));
 }
-const LINE_TAG = { reality: ["Reality", "pur"], hy2: ["Hysteria2", "grn"], cf: ["XHTTP", "cyan"], cfws: ["WS", "cyan"], ss: ["SS", "org"] };
+const LINE_TAG = { reality: ["直连", ""], hy2: ["UDP 直连", ""], cf: ["CDN", ""], ss: ["机场链式落地", ""] };
 
 /* 节点 */
 function pageNodes() {
@@ -941,13 +944,12 @@ function pageNode(s, tab) {
   if (!s) { setHead("这个节点已删除"); return h("div", { class: "card empty" }, h("a", { class: "btn", href: href("nodes") }, "返回节点列表")); }
   const [stT, stC] = nodeSt(s), isNew = s.status === "new";
   setTitle("节点", href("nodes"), s.name, pill(stC, stT));
-  setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", s.agent_version && `Agent ${s.agent_version}`, s.xray_version && `Xray ${s.xray_version}`, !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
+  setHead(h("span", { class: "mono" }, [s.public_ip || "等待上报 IP", !isNew && `心跳 ${ago(s.last_seen)}`].filter(Boolean).join(" · ")),
     !isNew && btn("封锁检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果")),
     !isNew && menu([["重新优选 Cloudflare IP", nodeAct(s, "optimize", "已安排，几分钟内更新")],
-      ["切换 Xray 版本", () => xrayDialog(s)],
       ["更换直连端口", () => confirmDlg("更换直连端口", "直连线路改用随机新端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); })]]));
   const nRel = s.relays.length + s.landings.length;
-  const tabs = [["overview", "概况"], ["lines", "线路", s.routes.filter((r) => PROTO[r.kind] && r.enabled).length], ["relay", "加速与出口", nRel || null], ["activity", "活动"], ["settings", "设置"]];
+  const tabs = [["overview", "概况"], ["lines", "线路", s.routes.filter((r) => PROTO[r.kind] && r.kind !== "cfws" && r.enabled).length], ["relay", "加速与出口", nRel || null], ["activity", "活动"], ["settings", "设置"]];
   const body = isNew && tab !== "settings" ? nodePending(s) : ({ overview: nodeOverview, lines: nodeLines, relay: nodeRelay, activity: nodeActivity, settings: nodeSettings }[tab] || nodeOverview)(s);
   const bar = xrayBar(s);
   if (bar) $("#pageBar").replaceChildren(bar);
@@ -988,7 +990,8 @@ function nodeOverview(s) {
       h("div", { class: "mute sm" }, `本月 ${fmtBytes(s.month || 0)} · ${s.month_users || 0} 个用户在用`),
       h("div", { class: "cbars tb" }, days.map((x) => h("i", { style: `height:${Math.max(4, x.bytes / mx * 100)}%`, title: `${x.day.slice(5)} ${fmtBytes(x.bytes)}` }))),
       h("div", { class: "axis" }, h("span", {}, "14 天前"), h("span", {}, "今天"))));
-  const lines = s.routes.filter((r) => PROTO[r.kind]).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
+  const ws = s.routes.find((r) => r.kind === "cfws");
+  const lines = s.routes.filter((r) => PROTO[r.kind] && r.kind !== "cfws").sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
   const ext = [...s.relays.map((r) => ({ n: r.name, k: relayKind(r), st: relayStatus(r, s) })), ...s.landings.map((l) => ({ n: l.name, k: "出口代理" + (l.info.ip ? ` · ${l.info.ip}` : ""), st: landStatus(l, s) }))];
   return h("div", { class: "stack" }, resCards(s), health,
     h("div", { class: "cols2" },
@@ -1041,7 +1044,7 @@ function resCards(s) {
         h("div", { class: "chart" }, lineSvg(tcp, udp, 150), h("div", { class: "ax" }, h("span", {}, "实线 TCP · 虚线 UDP"), h("span", {}, `运行 ${Math.floor((st.uptime || 0) / 86400)} 天`))))));
 }
 const ORDER = ["reality", "hy2", "cf", "cfws", "ss"];
-const ROLE = { reality: "主力", hy2: "部分网络更快", cf: "IP 受限时启用", cfws: "IP 受限时启用", ss: "机场链式落地，不进订阅" };
+const ROLE = { reality: "主力", hy2: "部分网络更快", cf: "IP 受限时启用", cfws: "IP 受限时启用", ss: "给「机场订阅」加速线路用，不进订阅" };
 function landStatus(l, s) {
   if (!l.enabled) return ["已停用", "idle"];
   if (l.info.ok == null) return [online(s) ? "检测中" : "—", "idle"];
@@ -1049,16 +1052,20 @@ function landStatus(l, s) {
 }
 
 function nodeLines(s) {
-  const lines = s.routes.filter((r) => PROTO[r.kind]).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
+  const ws = s.routes.find((r) => r.kind === "cfws");
+  const lines = s.routes.filter((r) => PROTO[r.kind] && r.kind !== "cfws").sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
   const re = lines.find((r) => r.kind === "reality"), cf = lines.find((r) => r.kind === "cf" && r.enabled), ips = cfIps(s);
-  const toggle = (r) => async () => { await api("PATCH", `/api/routes/${r.id}`, { enabled: !r.enabled }); await refresh(); toast(r.enabled ? "已关闭，约 1 分钟后生效" : "已打开，约 1 分钟后生效"); };
+  // CDN 线路的 XHTTP（v2rayN 等）和 WebSocket（Clash / sing-box）对用户是同一条线，一起开关
+  const toggle = (r) => async () => { const on = !r.enabled;
+    for (const x of r.kind === "cf" && ws ? [r, ws] : [r]) if (!!x.enabled !== on) await api("PATCH", `/api/routes/${x.id}`, { enabled: on });
+    await refresh(); toast(on ? "已打开，约 1 分钟后生效" : "已关闭，约 1 分钟后生效"); };
   return h("div", { class: "stack" },
     card("线路", btn("更换直连端口", () => confirmDlg("更换直连端口", "直连线路改用随机新端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); }), "sm"),
       h("div", { class: "tw" }, h("table", { class: "ut" }, h("thead", {}, h("tr", {}, h("th", {}, "线路"), h("th", { class: "hide-m" }, "用途"), h("th", {}, "端口"), h("th", {}), h("th", { style: "text-align:right" }, "启用"))),
         h("tbody", {}, lines.map((r) => { const noD = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host;
           return h("tr", {}, h("td", {}, h("div", { style: "font-weight:500" }, PROTO[r.kind][0]), h("div", { class: "faint sm" }, PROTO[r.kind][1])),
             h("td", { class: "hide-m mute" }, noD ? "需要先设置 CDN 域名" : ROLE[r.kind]),
-            h("td", { class: "mono" }, r.enabled && !noD ? r.port : "—"),
+            h("td", { class: "mono" }, r.enabled && !noD ? (r.kind === "cf" && ws?.enabled ? `${r.port} / ${ws.port}` : r.port) : "—"),
             h("td", { class: "act" }, r.kind === "reality" && r.enabled ? btn("目标站 " + (r.params?.sni || ""), () => targetDialog(s), "sm") : r.kind === "ss" && r.enabled ? btn("连接信息", () => ssDialog(s, r), "sm") : null),
             h("td", { class: "act" }, sw(!!r.enabled, toggle(r), noD && !r.enabled))); }))))),
     h("div", { class: "cols2" },
@@ -1075,7 +1082,7 @@ function nodeLines(s) {
 function nodeRelay(s) {
   const rel = s.relays, lands = s.landings;
   return h("div", { class: "stack" },
-    card("加速线路", btn("添加加速线路", () => relayForm(s), "sm", "plus"),
+    card(["加速线路", h("span", { class: "dir" }, "用户 → 加速线路 → ", s.name)], btn("添加加速线路", () => relayForm(s), "sm", "plus"),
       rel.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
         h("thead", {}, h("tr", {}, h("th", {}, "名称"), h("th", {}, "状态"), h("th", {}, "入口"), h("th", { class: "hide-t" }, "类型"), h("th", { class: "hide-m" }, "可用用户"), h("th", {}))),
         h("tbody", {}, rel.map((r) => h("tr", {},
@@ -1083,7 +1090,7 @@ function nodeRelay(s) {
           h("td", {}, relayPill({ ...r, landing: s })),
           h("td", { class: r.sub_url ? "" : "mono", style: "word-break:break-all" }, relayEntry(r)),
           h("td", { class: "hide-t mute" }, r.via_id ? h("span", {}, "中转节点 · ", nodeLink(S.servers.find((x) => x.id === r.via_id))) : relayKind(r)),
-          h("td", { class: "hide-m mute" }, relayUsers(r)),
+          h("td", { class: "hide-m mute" }, userLinks(r.all_users ? null : r.user_ids)),
           h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:4px;justify-content:flex-end" },
             btn("编辑", () => relayForm(s, r), "sm"),
             menu([[r.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/relays/${r.id}`, { enabled: !r.enabled }); await refresh(); })],
@@ -1092,14 +1099,14 @@ function nodeRelay(s) {
                 const d = await api("PATCH", `/api/relays/${r.id}`, { probe: true }); await refresh(); toast(d.info.ok ? `获取到 ${d.info.matched} 个可用节点` : d.info.err); })],
               "-", ["删除", () => confirmDlg("删除加速线路", `删除「${s.name}-${r.name}」？用户更新订阅后该节点消失。`, "删除", async () => { await api("DELETE", `/api/relays/${r.id}`); await refresh(); }), "danger"]]))))))))
       : h("div", { class: "empty" }, "国内直连这个节点慢时，经中转节点、端口转发服务或机场节点连过来")),
-    card("出口代理", btn("添加出口代理", () => exitForm(null, s), "sm", "plus"),
+    card(["出口代理", h("span", { class: "dir" }, "用户 → ", s.name, " → 出口代理 → 网站")], btn("添加出口代理", () => exitForm(null, s), "sm", "plus"),
       lands.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
         h("thead", {}, h("tr", {}, h("th", {}, "名称"), h("th", {}, "状态"), h("th", { class: "hide-m" }, "出口 IP"), h("th", { class: "hide-m" }, "可用用户"), h("th", {}))),
         h("tbody", {}, lands.map((l) => h("tr", {},
           h("td", {}, h("div", { style: "font-weight:500" }, l.name), h("div", { class: "mono faint" }, `${l.host}:${l.port}`)),
           h("td", {}, landPill(l)),
           h("td", { class: "hide-m mono" }, l.info.ip || "—"),
-          h("td", { class: "hide-m mute" }, S.users.filter((u) => l.user_ids.includes(u.id)).map((u) => u.name).join("、") || "未分配"),
+          h("td", { class: "hide-m mute" }, userLinks(l.user_ids)),
           h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:4px;justify-content:flex-end" },
             btn("编辑", () => exitForm(l, s), "sm"),
             menu([[l.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/landings/${l.id}`, { enabled: !l.enabled }); await refresh(); })],
@@ -1129,8 +1136,6 @@ function nodeSettings(s) {
       h("div", { class: "list" }, kv("Agent", h("span", { class: "mono" }, `${s.agent_version || "—"}${agentOld(s) ? ` → ${S.ver.agent}` : ""}`)),
         kv("Xray 内核", h("span", { class: "mono" }, `${s.xray_version || "—"}${xrayOld(s) ? ` → ${S.ver.xray}` : ""}`)), kv("Agent 自动升级", S.ver.agentAuto ? "开启" : "关闭")),
       h("div", { class: "acts" }, agentOld(s) && btn("升级 Agent", () => upgradeAgent(s)),
-        !!s.xray_version && btn("切换内核版本", () => xrayDialog(s)),
-        !!s.xray_version && canSwitch(s) && btn("重启内核", () => confirmDlg("重启 Xray 内核", "连接会中断几秒。", "重启", () => restartXray(s)())),
         h("span", { class: "sp" }), btn("重新生成安装命令", () => resetToken(s), "ghost"))),
     scard("删除节点", null, h("div", { class: "mute sm" }, "VPS 上的线路保持当前配置，不再自动维护；挂在它下面的加速线路和出口代理一起删除。"),
       h("div", { class: "acts" }, btn("删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); go("nodes"); }), "danger"))));
@@ -1164,13 +1169,9 @@ function relayForm(landing, r, pick) {
   const entry = h("input", { value: r && mode === "third" ? `${r.host}:${r.port}` : "", placeholder: "hk.example.com:30001" });
   const sub = h("input", { value: r?.sub_url || "", placeholder: "https://" });
   const filter = h("input", { value: r?.filter || "", placeholder: "香港|HK" });
-  const allU = r ? !!r.all_users : true;
-  const ucbs = S.users.map((u) => [u.id, ...cb(r ? r.user_ids.includes(u.id) : false, u.name)]);
-  let scope = allU ? "all" : "some";
   const box = h("div", {});
   const target = () => { const L = S.servers.find((x) => x.id === +land.value) || landing, re = L.routes.find((x) => x.kind === "reality");
     return L.public_ip && re ? `${L.public_ip}:${re.port}` : "等待节点上报"; };
-  const seg = (opts, cur, onPick) => h("div", { class: "seg" }, opts.map(([k, t]) => h("button", { type: "button", class: k === cur ? "on" : "", onclick: () => onPick(k) }, t)));
   const draw = () => {
     box.replaceChildren(h("div", {},
       !r && field("落地节点", land, "用户的出口 IP 所在节点"),
@@ -1185,15 +1186,13 @@ function relayForm(landing, r, pick) {
         field("节点筛选（可选）", filter, "按节点名匹配，留空使用全部，自动选择延迟最低的节点"),
         h("div", { class: "note", style: "margin-top:12px" }, "仅 Clash Meta 内核客户端可用：Clash Verge、FlClash、OpenClash")),
       field("名称", name, "订阅中显示为「落地节点-名称」"),
-      h("div", { class: "field" }, h("span", {}, "可用用户"),
-        seg([["all", "全部用户"], ["some", "指定用户"]], scope, (k) => { scope = k; draw(); }),
-        scope === "some" ? h("div", { style: "margin-top:4px" }, ucbs.map((x) => x[2])) : null)));
+      !r && h("div", { class: "mute sm", style: "margin-top:12px" }, "默认所有用户可用，可在用户详情里逐个关闭")));
   };
   land.addEventListener("change", draw);
   draw();
   const title = (RELAY_KINDS.find((x) => x[0] === mode) || [])[1];
   dialog(r ? `编辑加速线路 · ${landing.name}-${r.name}` : `添加加速线路 · ${title}`, box, [["取消"], [r ? "保存" : "添加", async () => {
-    const users = { all_users: scope === "all", user_ids: ucbs.filter((x) => x[1].checked).map((x) => x[0]) };
+    const users = {};
     const kind = mode === "air" ? { sub_url: sub.value, filter: filter.value } : mode === "third" ? { entry: entry.value } : r ? {} : { via_id: +via.value };
     const d = r ? await api("PATCH", `/api/relays/${r.id}`, { name: name.value, ...kind, ...users })
       : await api("POST", `/api/servers/${land.value}/relays`, { name: name.value, ...kind, ...users });
@@ -1208,17 +1207,15 @@ function exitForm(l, s) {
   const node = h("select", { disabled: !!l }, S.servers.filter((x) => x.status !== "new").map((x) => h("option", { value: x.id, selected: x.id === s.id ? "" : null }, x.name)));
   const name = h("input", { value: l ? l.name : "", placeholder: "纽约住宅" });
   const link = h("input", { placeholder: l ? "留空保持不变" : "socks5://用户:密码@IP:端口" });
-  const ucbs = S.users.map((u) => [u.id, ...cb(l ? l.user_ids.includes(u.id) : false, u.name)]);
   dialog(l ? `编辑出口代理 · ${l.name}` : "添加出口代理", h("div", {},
     !l && field("经由节点", node),
     field("名称", name),
     field("SOCKS5 地址", link, l ? `当前：${l.host}:${l.port}` : "也支持 IP:端口:用户:密码"),
-    ucbs.length ? h("div", { class: "field" }, h("span", {}, "可用用户"), ucbs.map((x) => x[2])) : null),
+    !l && h("div", { class: "mute sm", style: "margin-top:12px" }, "添加后在用户详情的「可用线路」里给指定用户开启")),
     [["取消"], [l ? "保存" : "添加", async () => {
-      const users = ucbs.filter((x) => x[1].checked).map((x) => x[0]);
-      if (l) await api("PATCH", `/api/landings/${l.id}`, { name: name.value, user_ids: users, ...(link.value.trim() ? { link: link.value } : {}) });
-      else await api("POST", `/api/servers/${node.value}/landings`, { name: name.value, link: link.value, user_ids: users });
-      await refresh(); goHash(nodeHref(l ? s.id : +node.value, "relay")); toast(l ? "已保存" : "已添加，约 1 分钟后生效");
+      if (l) await api("PATCH", `/api/landings/${l.id}`, { name: name.value, ...(link.value.trim() ? { link: link.value } : {}) });
+      else await api("POST", `/api/servers/${node.value}/landings`, { name: name.value, link: link.value, user_ids: [] });
+      await refresh(); goHash(nodeHref(l ? s.id : +node.value, "relay")); toast(l ? "已保存" : "已添加，到用户详情里给用户开启");
     }, "pri"]]);
 }
 
@@ -1421,10 +1418,17 @@ function accessCard(u) {
     ...S.servers.filter((s) => s.status !== "new").map((s) => { const SH = { reality: "直连", hy2: "UDP 直连", cf: "CDN", cfws: "CDN" }, k = s.routes.filter((r) => r.enabled && SH[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host)).map((r) => SH[r.kind]);
       return kv(h("span", {}, s.name, h("small", {}, [...new Set(k)].join(" + ") || "无可用线路")), sw(on(s.id), () => setNode(s.id))); }),
     ...rels.map((r) => kv(h("span", {}, `${r.landing.name}-${r.name}`, h("small", {}, "加速线路" + (r.sub_url ? " · 仅 Clash" : ""))),
-      r.all_users ? h("span", { class: "faint sm" }, "所有用户") : sw(r.user_ids.includes(u.id), () => save("r", r.id, !r.user_ids.includes(u.id))))),
+      sw(r.all_users || r.user_ids.includes(u.id), () => r.all_users
+        ? api("PATCH", `/api/relays/${r.id}`, { all_users: false, user_ids: S.users.filter((x) => x.id !== u.id).map((x) => x.id) }).then(refresh)
+        : save("r", r.id, !r.user_ids.includes(u.id))))),
     ...lands.map((l) => kv(h("span", {}, l.name, h("small", {}, "出口代理")), sw(l.user_ids.includes(u.id), () => save("l", l.id, !l.user_ids.includes(u.id))))),
   ];
-  return card("可用线路", h("span", { class: "mute sm" }, u.servers ? `指定 ${u.servers.length} 个节点` : "全部节点"), rows.length ? h("div", { class: "card-b list" }, rows) : h("div", { class: "empty" }, "还没有节点"));
+  // 订阅内容预览：客户端里实际会看到的节点
+  const prev = h("div", { class: "subprev" });
+  if (rows.length) api("GET", `/api/users/${u.id}/preview`).then((d) => prev.replaceChildren(
+    h("div", { class: "mute sm" }, u.blocked ? "已暂停，订阅里没有节点" : `订阅里的节点 · ${d.nodes.length} 个`),
+    d.nodes.length ? h("div", { class: "chips" }, d.nodes.map((n) => h("span", { class: "chip mono" }, n.name, n.clash ? h("small", {}, "仅 Clash") : null))) : null)).catch(() => {});
+  return card("可用线路", h("span", { class: "mute sm" }, u.servers ? `指定 ${u.servers.length} 个节点` : "全部节点"), rows.length ? [h("div", { class: "card-b list" }, rows), prev] : h("div", { class: "empty" }, "还没有节点"));
 }
 
 // 用户的可用节点：全部节点（含之后新加的）/ 指定节点
@@ -1703,18 +1707,17 @@ function setUpdate() {
   const comp = h("div", { class: "card" },
     h("div", { class: "card-h" }, h("h3", {}, "节点组件"), h("span", { class: "mute sm" }, `Agent 最新 ${V.agent} · Xray 内核最新 ${V.xray || "—"}`), h("span", { class: "sp" }),
       h("label", { class: "row", style: "gap:8px;font-size:13px;cursor:pointer" }, "Agent 自动升级", auto)),
-    h("div", { class: "card-b mute sm", style: "padding-bottom:12px" }, "Agent 随面板更新自动升级；Xray 内核手动切换，点版本号选择。"),
+    h("div", { class: "card-b mute sm", style: "padding-bottom:12px" }, "Agent 随面板更新自动升级；Xray 内核在节点详情顶部切换。"),
     nodes.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
       h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "Agent"), h("th", {}, "Xray 内核"), h("th", {}))),
       h("tbody", {}, nodes.map((x) => h("tr", {},
         h("td", {}, nodeLink(x)),
         h("td", { class: "mono" }, x.agent_version || "—", agentOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, "可升级") : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
         h("td", {}, x.xray_version ? h("span", { class: "row", style: "gap:8px;flex-wrap:nowrap" }, h("span", { class: "dot " + (x.xray_running ? "ok" : x.xray_stopped ? "" : "bad"), title: x.xray_running ? "运行中" : x.xray_stopped ? "已停止" : "未运行" }),
-          h("button", { class: "xver", title: "切换 Xray 版本", onclick: () => xrayDialog(x) }, h("span", { class: "mono" }, `v${x.xray_version.replace(/^v/, "")}`), ic("down")),
+          h("a", { class: "mono lk", href: nodeHref(x.id) }, `v${x.xray_version.replace(/^v/, "")}`),
           xrayOld(x) ? h("span", { class: "tag org" }, `可升级到 ${V.xray}`) : h("span", { class: "tag" }, "最新")) : "—"),
         h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:6px;justify-content:flex-end" },
-          agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm"),
-          h("a", { class: "btn sm", href: nodeHref(x.id) }, "内核控制")))))))) : h("div", { class: "empty" }, "还没有节点"));
+          agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm")))))))) : h("div", { class: "empty" }, "还没有节点"));
   return h("div", { class: "stack" }, panel, comp);
 }
 
