@@ -694,6 +694,8 @@ function reach(s) {
 }
 // 直连测试按运营商的结果：[["电信", 可达, 总数], ...]，旧记录没有分运营商时为空
 const ispList = (d) => ["电信", "联通", "移动"].filter((k) => d.isp?.[k]?.[1]).map((k) => [k, d.isp[k][0], d.isp[k][1]]);
+// 最近一次握手测试里全部失败的运营商（每家至少 2 个探针才算数）
+const deadIsps = (s) => { const d = s.checks[0]?.detail.find((x) => x.port !== 22); return d?.cn_tcp != null ? ispList(d).filter(([, o, t]) => t >= 2 && !o).map(([k]) => k) : []; };
 const ispCls = (ok, tot) => !tot ? "idle" : ok === tot ? "ok" : ok * 2 >= tot ? "warn" : "bad";
 // 表格里的紧凑显示：每家一个圆点 + 名称；没有分运营商的旧记录显示总数
 function ispCell(d) {
@@ -730,6 +732,9 @@ function attention() {
     else if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
     if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
       act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，几秒内识别新 IP"); }), "shield");
+    // 直连整体正常、但某家运营商握手全部失败：订阅仍保留直连（其他运营商要用），提醒这家的用户改用 CDN
+    const dead = s.status === "ok" ? deadIsps(s) : [];
+    if (dead.length) A("warn", `${s.name} 的直连在${dead.join("、")}网络不可用`, `${dead.join("、")}用户请改用 Cloudflare 优选节点，其他运营商不受影响。`, "查看节点", node, "signal");
     if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node, "alert");
     if (agentManual(s)) A("warn", `${s.name} 的 Agent 需要手动升级`, `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s), "up");
     for (const r of s.relays) if (r.enabled && r.info.ok === false) A("warn", `加速线路「${s.name}-${r.name}」不可用`, r.info.err || "检测失败", "查看", () => goHash(nodeHref(s.id, "relay")), "route");
