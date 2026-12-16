@@ -153,6 +153,11 @@ test("握手失败：能连上端口但握手失败按 IP 受限处理，不换�
   const check = (ok, tcp) => call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
     { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port, cn_ok: ok, cn_tcp: tcp, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
   assert.equal((await check(3, 10)).data.verdict, "throttled");
+  assert.equal((await state()).servers[0].status, "ok", "第一次握手失败先不切，等复测");
+  await check(9, 10);
+  assert.equal((await check(3, 10)).data.verdict, "throttled");
+  assert.equal((await state()).servers[0].status, "ok", "中间复测正常就重新计");
+  await check(3, 10);
   const s2 = (await state()).servers[0];
   assert.equal(s2.status, "ip_blocked");
   assert.equal(s2.routes.find((x) => x.kind === "reality").port, port, "回程丢包换端口没用，不换");

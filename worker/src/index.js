@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.34.0";
+const PANEL_VERSION = "0.34.1";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -1263,6 +1263,10 @@ async function agentCheck(req, env, s) {
   if (verdict === "port_blocked") {
     await rotateReality(env, s, "检测到直连端口被封，自动换端口", ["reality"], true);
     await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
+  } else if (verdict === "throttled" && prev !== "ip_blocked" && s.ok_streak !== -1) {
+    // 握手测试受国内晚高峰、探针自身网络影响大，第一次失败先不切，马上再测一次确认（ok_streak=-1 表示待确认）
+    const acts = new Set(JSON.parse(s.actions || "[]")); acts.add("check");
+    await env.DB.prepare("UPDATE servers SET ok_streak=-1, actions=? WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
   } else if (verdict === "ip_blocked" || verdict === "throttled") {
     if (prev !== "ip_blocked") {
       await env.DB.prepare("UPDATE servers SET status='ip_blocked', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
@@ -1277,7 +1281,7 @@ async function agentCheck(req, env, s) {
         await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
         await event(env, s.id, "直连已恢复（连续 2 次检测正常），订阅恢复直连线路", true);
       } else await env.DB.prepare("UPDATE servers SET ok_streak=? WHERE id=?").bind(streak, s.id).run();
-    } else if (prev !== "ok") await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
+    } else if (prev !== "ok" || s.ok_streak) await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (rr && rr.verdict === "closed") {
     await event(env, s.id, `直连端口 ${rr.port} 海外也连不上：Xray 没在运行或被防火墙拦截`, true);
   }
