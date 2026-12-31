@@ -18,7 +18,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.41.1";
+const PANEL_VERSION = "0.42.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -840,6 +840,7 @@ async function admin(req, env, url) {
       return json({ ok: true });
     }
     if (a === "rotate") { await rotateReality(env, s, "手动换端口", ["reality", "hy2"], false, true); return json({ ok: true }); }
+    if (a === "rotate_backup") { await rotateReality(env, s, "手动换端口", ["reality2"]); return json({ ok: true }); }
     if (a === "reset_token") {
       const token = rand(32);
       await env.DB.prepare("UPDATE servers SET token_hash=? WHERE id=?").bind(await sha256(token), id).run();
@@ -986,7 +987,7 @@ async function admin(req, env, url) {
         env.DB.prepare("UPDATE routes SET enabled=? WHERE id=?").bind(on, rt.id),
         env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(rt.server_id),
       ]);
-      const label = { reality: "直连线路（Reality）", hy2: "UDP 直连（Hysteria2）", cf: "CDN 线路（XHTTP）", cfws: "CDN 线路（WebSocket）", ss: "链式落地（Shadowsocks）" }[rt.kind] || rt.kind;
+      const label = { reality: "直连线路（Reality）", reality2: "备用直连端口", hy2: "UDP 直连（Hysteria2）", cf: "CDN 线路（XHTTP）", cfws: "CDN 线路（WebSocket）", ss: "链式落地（Shadowsocks）" }[rt.kind] || rt.kind;
       if (rt.kind === "reality") await bumpVias(env, rt.server_id);
       await event(env, rt.server_id, `${on ? "打开" : "关闭"}了${label}`);
     }
@@ -1249,12 +1250,12 @@ async function rotateReality(env, s, why, kinds = ["reality"], alert = false, fo
     do { port = randInt(20000, 60000); } while (busy.has(port));
     busy.add(port);
     st.push(env.DB.prepare("UPDATE routes SET port=? WHERE id=?").bind(port, r.id));
-    msg.push(`${r.kind === "hy2" ? "Hy2" : "直连"}端口 ${r.port} → ${port}`);
+    msg.push(`${{ hy2: "Hy2", reality2: "备用直连" }[r.kind] || "直连"}端口 ${r.port} → ${port}`);
   }
   if (!st.length) return;
   st.push(env.DB.prepare("UPDATE servers SET version=version+1 WHERE id=?").bind(s.id));
   await env.DB.batch(st);
-  await bumpVias(env, s.id);
+  if (kinds.includes("reality")) await bumpVias(env, s.id);
   const tp = kinds.includes("reality") && (await hasThirdParty(env, s.id)) ? "。第三方中转的转发目标需要改成新端口" : "";
   await event(env, s.id, `${why}：${msg.join("，")}${tp}`, alert || !!tp);
 }
@@ -1288,6 +1289,12 @@ async function ensureRoutes(env, s, busy) {
     busy.add(port);
     // Hy2（UDP/QUIC）比 Reality 更容易被识别，默认关闭，需要时在面板里打开
     add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)").bind(s.id, "hy2", port, JSON.stringify({ sni: "www.bing.com" })));
+  }
+  if (!routes.some((r) => r.kind === "reality2")) {
+    let port; do { port = randInt(20000, 60000); } while (busy.has(port));
+    busy.add(port);
+    // 备用直连端口：和主端口共用密钥、目标站。主端口被封时客户端直接切过去，不用等更新订阅。默认关闭
+    add.push(env.DB.prepare("INSERT INTO routes (server_id, kind, port, params, enabled) VALUES (?,?,?,?,0)").bind(s.id, "reality2", port, JSON.stringify({ sid: randHex(8) })));
   }
   // Shadowsocks 2022 入站：给机场节点 / 中转机做链式代理的落地（加密，不靠白名单）。不进订阅，默认关闭
   // 旧版的 SOCKS5 入站（明文）直接改成 SS，沿用端口，保持关闭
@@ -1369,8 +1376,8 @@ async function agentHello(req, env, s) {
       const r = await env.DB.prepare("SELECT * FROM routes WHERE id=? AND server_id=?").bind(+rid, s.id).first();
       if (!r) continue;
       const p = JSON.parse(r.params);
-      if (r.kind === "reality" && (p.pbk !== k.pbk || p.sni !== k.sni)) {
-        if (p.sni && k.sni && p.sni !== k.sni && p.pbk === k.pbk) {
+      if ((r.kind === "reality" || r.kind === "reality2") && (p.pbk !== k.pbk || p.sni !== k.sni)) {
+        if (r.kind === "reality" && p.sni && k.sni && p.sni !== k.sni && p.pbk === k.pbk) {
           const sw = b.targets?.last_switch;
           const why = sw && sw.to === k.sni ? `（${String(sw.why).slice(0, 100)}）` : "";
           await event(env, s.id, `Reality 目标站已更换：${p.sni} → ${k.sni}${why}，客户端更新订阅后生效`, true);
@@ -1457,6 +1464,7 @@ async function agentHello(req, env, s) {
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
   if ((+b.applied_version || 0) !== cur.version || b.want_config) {
     const routes = (await env.DB.prepare("SELECT id, kind, port, params FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
+    if (!routes.some((r) => r.kind === "reality")) routes.splice(0, routes.length, ...routes.filter((r) => r.kind !== "reality2"));   // 主端口关了，备用端口也不开
     const all = (await env.DB.prepare("SELECT id, name, uuid, server_ids FROM users WHERE enabled=1 AND blocked=''").all()).results
       .filter((u) => userOn(u, s.id)).map(({ server_ids, ...u }) => u);
     const users = [...all];
@@ -1512,6 +1520,8 @@ async function agentCheck(req, env, s) {
   const reality = await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND kind='reality'").bind(s.id).first();
   const ssh = res.find((x) => x.port === 22);
   const rr = reality && res.find((x) => x.port === reality.port);
+  const bak = await env.DB.prepare("SELECT port FROM routes WHERE server_id=? AND kind='reality2' AND enabled=1").bind(s.id).first();
+  const bakBlocked = !!bak && res.find((x) => x.port === bak.port)?.verdict === "blocked";
   const ctrlBad = !b.ctrl_tot || b.ctrl_ok * 2 < b.ctrl_tot;
 
   let verdict = "unknown";
@@ -1526,7 +1536,7 @@ async function agentCheck(req, env, s) {
 
   const prev = s.status;
   if (verdict === "port_blocked") {
-    await rotateReality(env, s, "检测到直连端口被封，自动换端口", ["reality"], true);
+    await rotateReality(env, s, "检测到直连端口被封，自动换端口", bakBlocked ? ["reality", "reality2"] : ["reality"], true);
     await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(s.id).run();
   } else if (verdict === "throttled" && prev === "ok" && s.ok_streak !== -1) {
     // 握手测试受国内晚高峰、探针自身网络影响大，第一次失败先不切，马上再测一次确认（ok_streak=-1 表示待确认）
@@ -1551,6 +1561,7 @@ async function agentCheck(req, env, s) {
       await event(env, s.id, "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
     } else await env.DB.prepare("UPDATE servers SET ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (verdict === "ok") {
+    if (bakBlocked) await rotateReality(env, s, "检测到备用直连端口被封，自动换端口", ["reality2"]);   // 主端口还能用，不推送
     if (prev === "ip_blocked" || prev === "unstable") {
       const streak = s.ok_streak + 1;
       if (streak >= 2) {
@@ -1645,11 +1656,13 @@ async function nodeList(env, u) {
     if (!userOn(u, s.id)) continue;
     const routes = (await env.DB.prepare("SELECT * FROM routes WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
     const by = (k) => routes.find((r) => r.kind === k);
-    const re = by("reality"), hy = by("hy2"), cf = by("cf"), ws = by("cfws"), ssr = by("ss");
+    const re = by("reality"), re2 = by("reality2"), hy = by("hy2"), cf = by("cf"), ws = by("cfws"), ssr = by("ss");
     const direct = [], viaCf = [];
     if (re && s.public_ip) {
       const p = JSON.parse(re.params);
       if (p.pbk && p.sni) direct.push({ t: "reality", name: `${s.name}-直连`, server: s.public_ip, port: re.port, uuid: u.uuid, sni: p.sni, pbk: p.pbk, sid: p.sid });
+      const q = re2 && JSON.parse(re2.params);
+      if (q?.pbk && q.sni) direct.push({ t: "reality", bak: true, name: `${s.name}-直连备用`, server: s.public_ip, port: re2.port, uuid: u.uuid, sni: q.sni, pbk: q.pbk, sid: q.sid });
     }
     if (hy && s.public_ip) {
       const p = JSON.parse(hy.params);
@@ -1670,7 +1683,7 @@ async function nodeList(env, u) {
     // 用派生 UUID，xray 按 UUID 把流量转到对应落地
     // 中转入口：和直连同一套 Reality 参数，只是地址换成中转入口；IP 受限时中转照样能用
     const rels = (await env.DB.prepare("SELECT r.*, v.public_ip AS vip FROM relays r LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 ORDER BY r.id").bind(s.id).all()).results.filter((r) => relayFor(r, u.id));
-    const rn = direct.find((n) => n.t === "reality");
+    const rn = direct.find((n) => n.t === "reality" && !n.bak);
     const viaRelay = [];
     if (rn) for (const r of rels.filter((x) => !x.sub_url)) { const host = r.via_id ? r.vip : r.host; if (host && r.port) viaRelay.push({ ...rn, name: `${s.name}-${r.name}`, server: host, port: r.port }); }
     // 机场前置：只有 Clash（mihomo）能表达。客户端先连机场节点（provider 里挑最快的），再经 Shadowsocks 到本节点
@@ -1683,7 +1696,7 @@ async function nodeList(env, u) {
     const lands = (await env.DB.prepare("SELECT * FROM landings WHERE server_id=? AND enabled=1 ORDER BY id").bind(s.id).all()).results.filter((l) => landFor(l, u.id));
     const viaLand = [];
     const safe = viaRelay.length ? [viaRelay[0]] : viaCf.filter((n) => n.server === viaCf[0]?.server);
-    const entry = blocked || (unstable && safe.length) ? safe : direct.filter((n) => n.t === "reality");
+    const entry = blocked || (unstable && safe.length) ? safe : direct.filter((n) => n.t === "reality" && !n.bak);
     for (const l of lands) {
       const id = await landUuid(u, l);
       for (const n of entry) viaLand.push({ ...n, uuid: id, land: l.name, name: l.name });
@@ -1837,6 +1850,7 @@ function subKeys(u, servers, routes, lands, rels) {
     for (const r of rs) {
       const p = typeof r.params === "string" ? JSON.parse(r.params) : r.params;
       if (r.kind === "reality" && p.pbk) out[`${s.id}:r`] = h(s.public_ip, r.port, p.pbk, p.sid, p.sni);
+      if (r.kind === "reality2" && p.pbk && rs.some((x) => x.kind === "reality")) out[`${s.id}:r2`] = h(s.public_ip, r.port, p.pbk, p.sid, p.sni);
       if (r.kind === "hy2" && p.pin) out[`${s.id}:h`] = h(s.public_ip, r.port, p.pin, p.sni);
       if ((r.kind === "cf" || r.kind === "cfws") && s.cf_host) out[`${s.id}:${r.kind}`] = h(s.cf_host, r.port, p.path);
     }

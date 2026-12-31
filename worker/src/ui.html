@@ -557,6 +557,7 @@ const NODE_ST = { new: ["待安装", "idle"], ok: ["运行正常", "ok"], port_b
 const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], throttled: ["握手失败", "bad"], unknown: ["结果不确定", "idle"] };
 const PROTO = {
   reality: ["直连线路", "VLESS Reality", "主力线路，速度最快"],
+  reality2: ["备用直连端口", "VLESS Reality", "主端口被封时用"],
   hy2: ["UDP 直连", "Hysteria2", "部分网络更快，但更容易被识别"],
   cf: ["CDN 线路", "XHTTP · WebSocket", "直连受限时自动使用"],
   cfws: ["CDN 线路", "WebSocket", "直连受限时自动使用（Clash / sing-box）"],
@@ -827,7 +828,7 @@ function nodeTable(full) {
       h("th", { class: "hide-t" }, "Cloudflare 优选"), h("th", { class: "hide-m" }, "今日流量"), full ? h("th", { class: "hide-t" }, "本月流量") : null, h("th", { class: "hide-m" }, "心跳"))),
     h("tbody", {}, S.servers.map((s) => {
       const [ct, cc] = nodeSt(s), ip = cfIps(s).find((x) => x.ms), rc = online(s) ? reach(s) : null;
-      const lines = s.routes.filter((r) => r.enabled && LINE_TAG[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host));
+      const lines = s.routes.filter((r) => r.enabled && LINE_TAG[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host)).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
       return h("tr", { class: "go", "data-q": `${s.name} ${s.public_ip || ""}`.toLowerCase(), onclick: () => goHash(nodeHref(s.id)) },
         h("td", {}, h("a", { class: "lk", href: nodeHref(s.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, s.name), h("div", { class: "mono mute" }, s.public_ip || "—")),
         h("td", {}, pill(cc, ct)),
@@ -957,7 +958,7 @@ function searchBox(ph, tbl) {
   return h("label", { class: "search" }, ic("search"), h("input", { placeholder: ph, oninput: (e) => { const q = e.target.value.trim().toLowerCase();
     tbl.querySelectorAll("tbody tr").forEach((tr) => { tr.style.display = !q || (tr.dataset.q || "").includes(q) ? "" : "none"; }); } }));
 }
-const LINE_TAG = { reality: ["直连", ""], hy2: ["UDP 直连", ""], cf: ["CDN", ""], ss: ["机场链式落地", ""] };
+const LINE_TAG = { reality: ["直连", ""], reality2: ["备用直连", ""], hy2: ["UDP 直连", ""], cf: ["CDN", ""], ss: ["机场链式落地", ""] };
 
 /* 节点 */
 function pageNodes() {
@@ -1082,8 +1083,8 @@ function resCards(s) {
       h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "连接数"), h("span", { class: "sp" }), h("span", { class: "sm" }, h("span", { class: "mute" }, "TCP "), String(last[7]), h("span", { class: "mute", style: "margin-left:14px" }, "UDP "), String(last[8]))),
         h("div", { class: "chart" }, lineSvg(tcp, udp, 150), h("div", { class: "ax" }, h("span", {}, "实线 TCP · 虚线 UDP"), h("span", {}, `运行 ${Math.floor((st.uptime || 0) / 86400)} 天`))))));
 }
-const ORDER = ["reality", "hy2", "cf", "cfws", "ss"];
-const ROLE = { reality: "主力", hy2: "部分网络更快", cf: "备用", cfws: "备用", ss: "给「机场订阅」加速线路用，不进订阅" };
+const ORDER = ["reality", "reality2", "hy2", "cf", "cfws", "ss"];
+const ROLE = { reality: "主力", reality2: "主端口被封时用", hy2: "部分网络更快", cf: "备用", cfws: "备用", ss: "给「机场订阅」加速线路用，不进订阅" };
 function landStatus(l, s) {
   if (!l.enabled) return ["已停用", "idle"];
   if (l.info.ok == null) return [online(s) ? "检测中" : "—", "idle"];
@@ -1116,12 +1117,12 @@ function nodeLines(s) {
   return h("div", { class: "stack" },
     card("线路", btn("更换直连端口", () => confirmDlg("更换直连端口", "直连线路改用随机新端口，用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); await refresh(); }), "sm"),
       h("div", { class: "tw" }, h("table", { class: "ut" }, h("thead", {}, h("tr", {}, h("th", {}, "线路"), h("th", { class: "hide-m" }, "用途"), h("th", {}, "端口"), h("th", {}), h("th", { style: "text-align:right" }, "启用"))),
-        h("tbody", {}, lines.map((r) => { const noD = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host;
+        h("tbody", {}, lines.map((r) => { const noD = (r.kind === "cf" || r.kind === "cfws") && !s.cf_host, noM = r.kind === "reality2" && !re?.enabled;
           return h("tr", {}, h("td", {}, h("div", { style: "font-weight:500" }, PROTO[r.kind][0]), h("div", { class: "faint sm" }, PROTO[r.kind][1])),
-            h("td", { class: "hide-m mute" }, noD ? "需要先设置 CDN 域名" : ROLE[r.kind]),
-            h("td", { class: "mono" }, r.enabled && !noD ? (r.kind === "cf" && ws?.enabled ? `${r.port} / ${ws.port}` : r.port) : "—"),
-            h("td", { class: "act" }, r.kind === "reality" && r.enabled ? btn("目标站 " + (r.params?.sni || ""), () => targetDialog(s), "sm") : r.kind === "ss" && r.enabled ? btn("连接信息", () => ssDialog(s, r), "sm") : null),
-            h("td", { class: "act" }, sw(!!r.enabled, toggle(r), noD && !r.enabled))); }))))),
+            h("td", { class: "hide-m mute" }, noD ? "需要先设置 CDN 域名" : noM ? "需要先打开直连线路" : ROLE[r.kind]),
+            h("td", { class: "mono" }, r.enabled && !noD && !noM ? (r.kind === "cf" && ws?.enabled ? `${r.port} / ${ws.port}` : r.port) : "—"),
+            h("td", { class: "act" }, r.kind === "reality" && r.enabled ? btn("目标站 " + (r.params?.sni || ""), () => targetDialog(s), "sm") : r.kind === "reality2" && r.enabled && !noM ? btn("换端口", () => confirmDlg("更换备用直连端口", "用户更新订阅后生效。", "更换", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate_backup" }); await refresh(); }), "sm") : r.kind === "ss" && r.enabled ? btn("连接信息", () => ssDialog(s, r), "sm") : null),
+            h("td", { class: "act" }, sw(!!r.enabled, toggle(r), (noD || noM) && !r.enabled))); }))))),
     h("div", { class: "cols2" },
       card("Cloudflare 优选 IP", h("span", { class: "row", style: "gap:6px" }, h("span", { class: "mute sm" }, s.custom_ips ? "手动指定" : "自动"), btn("手动指定", () => editIps(s), "sm")),
         ips.length ? h("div", { class: "card-b list" }, ips.slice(0, 10).map((x, i) => kv(h("span", { class: "mono" }, h("span", { class: "faint", style: "margin-right:10px" }, `#${i + 1}`), x.ip), x.ms ? h("span", { class: "mono " + msCls(x.ms) }, `${x.ms} ms`) : "")))
@@ -1477,7 +1478,7 @@ function accessCard(u) {
     await api("PATCH", `/api/users/${u.id}`, kind === "r" ? { relays: next } : { lands: next }); await refresh();
   };
   const rows = [
-    ...S.servers.filter((s) => s.status !== "new").map((s) => { const SH = { reality: "直连", hy2: "UDP 直连", cf: "CDN", cfws: "CDN" }, k = s.routes.filter((r) => r.enabled && SH[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host)).map((r) => SH[r.kind]);
+    ...S.servers.filter((s) => s.status !== "new").map((s) => { const SH = { reality: "直连", reality2: "备用直连", hy2: "UDP 直连", cf: "CDN", cfws: "CDN" }, k = s.routes.filter((r) => r.enabled && SH[r.kind] && !((r.kind === "cf" || r.kind === "cfws") && !s.cf_host)).sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind)).map((r) => SH[r.kind]);
       return kv(h("span", {}, s.name, h("small", {}, [...new Set(k)].join(" + ") || "无可用线路")), sw(on(s.id), () => setNode(s.id))); }),
     ...rels.map((r) => kv(h("span", {}, `${r.landing.name}-${r.name}`, h("small", {}, "加速线路" + (r.sub_url ? " · 仅 Clash" : ""))),
       sw(r.all_users || r.user_ids.includes(u.id), () => r.all_users

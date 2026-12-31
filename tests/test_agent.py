@@ -65,6 +65,38 @@ class BuildTest(unittest.TestCase):
         rs = next(i for i in c["inbounds"] if i["tag"] == "reality-1")["streamSettings"]["realitySettings"]
         self.assertEqual((rs["privateKey"], rs["serverNames"][0]), ("OLD", "www.apple.com"), "已有密钥不能重新生成，否则用户全部掉线")
 
+    def test_backup_port_shares_key(self):
+        bak = {"id": 7, "kind": "reality2", "port": 45555, "params": {"sid": "ffff0000"}}
+        c, state = build({**CFG, "routes": [bak] + CFG["routes"]})
+        by = {i["tag"]: i for i in c["inbounds"]}
+        a, b = by["reality-1"], by["reality-7"]
+        ra, rb = a["streamSettings"]["realitySettings"], b["streamSettings"]["realitySettings"]
+        self.assertEqual((b["port"], rb["shortIds"]), (45555, ["ffff0000"]))
+        self.assertEqual((ra["privateKey"], ra["serverNames"]), (rb["privateKey"], rb["serverNames"]))
+        self.assertEqual(a["settings"], b["settings"])
+        self.assertEqual(state["keys"]["7"], {"pbk": "PUB", "sni": "www.microsoft.com"}, "不带 priv，目标站检查不会查两遍")
+        state["keys"]["1"]["sni"] = "www.apple.com"      # 换目标站后两个端口一起换
+        c, state = build({**CFG, "routes": CFG["routes"] + [bak]}, state)
+        self.assertEqual({i["streamSettings"]["realitySettings"]["serverNames"][0] for i in c["inbounds"] if i["tag"].startswith("reality")}, {"www.apple.com"})
+        self.assertEqual(state["keys"]["7"]["sni"], "www.apple.com")
+        c, _ = build({**CFG, "routes": [bak]})
+        self.assertNotIn("reality-7", {i["tag"] for i in c["inbounds"]}, "主端口没开就不单独建")
+
+    def test_check_covers_both_ports(self):
+        sent, tls = [], []
+        def run(routes):
+            sent.clear(); tls.clear()
+            with mock.patch.object(agent, "gp_pick", side_effect=lambda n: sent.append(n) or True), \
+                 mock.patch.object(agent, "gp_start", side_effect=lambda ip, p, loc: "x"), \
+                 mock.patch.object(agent, "gp_start_https", side_effect=lambda ip, p, loc, sni: tls.append((p, sni)) or "x"), \
+                 mock.patch.object(agent, "gp_result", return_value=[]), \
+                 mock.patch.object(agent, "http", side_effect=lambda m, u, b, h: sent.append(b) or (200, '{"verdict":"ok"}')):
+                self.assertTrue(agent.do_check("https://p", "t", {"routes": routes, "keys": {"1": {"sni": "a.com"}}}, "1.2.3.4"))
+            return sent[0], [x["port"] for x in sent[1]["results"]], list(tls)
+        main, bak = {"id": 1, "kind": "reality", "port": 443}, {"id": 7, "kind": "reality2", "port": 45555}
+        self.assertEqual(run([main]), (agent.CHECK_COST, [22, 443], [(443, "a.com")]))
+        self.assertEqual(run([bak, main]), (agent.CHECK_COST + agent.BAK_COST, [22, 443, 45555], [(443, "a.com"), (45555, "a.com")]))
+
     def test_users_and_emails(self):
         c, _ = build()
         emails = [cl["email"] for cl in next(i for i in c["inbounds"] if i["tag"] == "reality-1")["settings"]["clients"]]

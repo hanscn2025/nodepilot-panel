@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.25.0"
+VERSION = "0.26.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -38,6 +38,7 @@ GP_TOKEN = ""                # 面板下发的 Globalping token（可选）
 GP_USE = ""                  # 这一轮用哪个额度：token 或 ""（匿名，按 VPS IP 计）
 GP_STAT = {"auth": False, "bad": False, "low_at": 0, "left": None}
 CHECK_COST = 10 + 2 * (10 + 8)   # 被墙检测一轮用掉的探针数（Globalping 按探针计额度）
+BAK_COST = 10 + 8                # 开了备用直连端口时多用的
 GP_RETRY = 15 * 60           # 额度不够时多久后再试
 
 # Reality 伪装站点候选。要求：TLS1.3、支持 X25519MLKEM768（Xray 26.9.8+ 需要）、证书含该域名、支持 h2，
@@ -395,13 +396,22 @@ def build(cfg, state):
     # 流量统计按 email 区分用户；走落地的派生用户 email 带上落地编号，路由按它分流
     em = lambda u: f"u{u['id']}" + (f"-l{u['lid']}" if u.get("lid") else "")
     inbounds, extra_rules = [], []
-    for r in cfg["routes"]:
+    main_key = None
+    # 备用直连端口和主端口共用密钥、目标站，只是端口不同：先处理主端口
+    for r in sorted(cfg["routes"], key=lambda r: r["kind"] == "reality2"):
         rid = str(r["id"])
-        if r["kind"] == "reality":
+        if r["kind"] == "reality2" and not main_key:
+            continue                      # 主端口没开，备用端口不单独存在
+        if r["kind"] in ("reality", "reality2"):
             k = state["keys"].get(rid)
-            if not k:
+            if r["kind"] == "reality2":
+                k = main_key
+                state["keys"][rid] = {"pbk": k["pbk"], "sni": k["sni"]}    # 不带 priv：目标站检查只看主端口那份
+            elif not k:
                 priv, pub = gen_x25519()
                 k = state["keys"][rid] = {"priv": priv, "pbk": pub, "sni": pick_sni(state)}
+            if r["kind"] == "reality":
+                main_key = k
             inbounds.append({
                 "tag": f"reality-{rid}", "listen": "0.0.0.0", "port": r["port"], "protocol": "vless",
                 "settings": {"decryption": "none", "clients": [
@@ -920,24 +930,32 @@ def ping_stats(d):
     return ok, tot
 
 
+def backup_port(state):
+    return next((r["port"] for r in state.get("routes", []) if r["kind"] == "reality2"), None)
+
+
+def check_cost(state):
+    return CHECK_COST + (BAK_COST if backup_port(state) else 0)
+
+
 def do_check(panel, token, state, ip):
     reality = next((r for r in state.get("routes", []) if r["kind"] == "reality"), None)
     if not ip or not reality:
         return True
-    if not gp_pick(CHECK_COST):
+    if not gp_pick(check_cost(state)):
         log(f"被墙检测：Globalping 额度不够，{GP_RETRY // 60} 分钟后再试")
         return False
     cn = CN_ISP
     intl = [{"magic": "HK", "limit": 2}, {"magic": "JP", "limit": 2}, {"magic": "SG", "limit": 2}, {"magic": "US", "limit": 2}]
-    ports = [22, reality["port"]]
+    direct = [p for p in (reality["port"], backup_port(state)) if p]     # 主端口在前，面板按这个顺序显示
+    ports = [22] + direct
     ctrl = gp_start("www.baidu.com", 443, [{"country": "CN", "limit": 10}])
     # 按运营商挑不到足够探针时，退回到不分运营商的国内探针
-    rport = reality["port"]
     sni = (state.get("keys", {}).get(str(reality.get("id"))) or {}).get("sni") or "www.microsoft.com"
     cn_start = lambda p: gp_start(ip, p, cn) or gp_start(ip, p, [{"country": "CN", "limit": 10}])
     # 直连端口在国内用握手测试（能测出“连得上但数据回不来”），22 端口和海外仍用 TCP 连接测试
-    cn_tls = lambda: gp_start_https(ip, rport, cn, sni) or gp_start_https(ip, rport, [{"country": "CN", "limit": 10}], sni)
-    ids = {p: (cn_tls() if p == rport else cn_start(p), gp_start(ip, p, intl)) for p in ports}
+    cn_tls = lambda p: gp_start_https(ip, p, cn, sni) or gp_start_https(ip, p, [{"country": "CN", "limit": 10}], sni)
+    ids = {p: (cn_tls(p) if p in direct else cn_start(p), gp_start(ip, p, intl)) for p in ports}
     if not ctrl or not all(a and b for a, b in ids.values()):
         log(f"被墙检测：Globalping 拒绝了请求（可能额度用完），{GP_RETRY // 60} 分钟后再试")
         GP_STAT["low_at"] = int(time.time())
@@ -947,7 +965,7 @@ def do_check(panel, token, state, ip):
     for p, (a, b) in ids.items():
         da = gp_result(a)
         in_ok, in_tot = ping_stats(gp_result(b))
-        if p == rport:
+        if p in direct:
             cn_ok, cn_tcp, cn_tot, isp = https_stats(da)
             results.append({"port": p, "cn_ok": cn_ok, "cn_tcp": cn_tcp, "cn_tot": cn_tot, "in_ok": in_ok, "in_tot": in_tot, "isp": isp})
         else:
@@ -980,7 +998,7 @@ def do_optimize(panel, token, state):
     host = state.get("cf_host")
     if not host:
         return True
-    if not gp_pick(OPT_COST + CHECK_COST):       # 留出一轮被墙检测的额度
+    if not gp_pick(OPT_COST + check_cost(state)):       # 留出一轮被墙检测的额度
         log(f"优选：Globalping 额度不够，{GP_RETRY // 60} 分钟后再试")
         return False
     left = GP_STAT["left"]

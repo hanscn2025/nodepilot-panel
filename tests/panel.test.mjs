@@ -94,7 +94,7 @@ test("添加节点 + agent 首次心跳：自动建好全部线路，配置下�
   const h = await hello(srvToken);
   assert.ok(h.config, "首次心跳要拿到配置");
   const kinds = (await state()).servers[0].routes.map((x) => x.kind).sort();
-  assert.deepEqual(kinds, ["cf", "cfws", "hy2", "reality", "ss"]);
+  assert.deepEqual(kinds, ["cf", "cfws", "hy2", "reality", "reality2", "ss"]);
   assert.deepEqual(h.config.routes.map((x) => x.kind).sort(), ["cf", "cfws", "reality"], "hy2 和 ss 默认关闭，不下发");
   const s = (await state()).servers[0];
   assert.equal(s.status, "ok");
@@ -151,6 +151,42 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("洛杉矶-直连"), "一次正常还不恢复");
   await check(10);
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
+});
+
+test("备用直连端口：默认关；打开后进订阅；哪个端口被封只换哪个；主端口关了它也不生效", async () => {
+  const get = async () => (await state()).servers[0], rt = (s, k) => s.routes.find((x) => x.kind === k);
+  let s = await get(); const b0 = rt(s, "reality2");
+  assert.equal(b0.enabled, 0);
+  await api("PATCH", `/api/routes/${b0.id}`, { enabled: true });
+  let h = await hello(srvToken, { applied_version: 0 });
+  assert.ok(h.config.routes.some((r) => r.kind === "reality2" && r.params.sid));
+  const list = async () => names((await sub(user.sub_token, "v2ray")).data);
+  assert.ok(!(await list()).includes("洛杉矶-直连备用"), "agent 还没建好（旧版 agent 不认识）就不进订阅");
+  await hello(srvToken, { applied_version: h.version, keys: { [b0.id]: { pbk: "PBKtestPublicKey123", sni: "www.microsoft.com" } } });
+  assert.deepEqual((await list()).slice(0, 2), ["洛杉矶-直连", "洛杉矶-直连备用"]);
+  const link = links((await sub(user.sub_token, "v2ray")).data).find((l) => l.includes(`:${b0.port}?`));
+  assert.ok(link.includes("security=reality") && link.includes("pbk=PBKtestPublicKey123"));
+  const check = async (main, bak, ssh = 10) => { const s = await get(), x = (port, cn) => ({ port, cn_ok: cn, cn_tcp: cn, cn_tot: 10, in_ok: 8, in_tot: 8 });
+    return (await call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [{ port: 22, cn_ok: ssh, cn_tot: 10, in_ok: 8, in_tot: 8 },
+      x(rt(s, "reality").port, main), x(rt(s, "reality2").port, bak)] }, { auth: false, agent: srvToken })).data.verdict; };
+  const ports = async () => { const s = await get(); return [rt(s, "reality").port, rt(s, "reality2").port]; };
+  let [m, b] = await ports(), m2, b2;
+  assert.equal(await check(10, 10), "ok"); assert.deepEqual(await ports(), [m, b]);
+  assert.equal(await check(0, 10), "port_blocked"); [m2, b2] = await ports(); assert.notEqual(m2, m); assert.equal(b2, b, "备用端口好好的，不动");
+  [m, b] = [m2, b2];
+  assert.equal(await check(10, 0), "ok"); [m2, b2] = await ports(); assert.equal(m2, m); assert.notEqual(b2, b);
+  [m, b] = [m2, b2];
+  await check(0, 0); [m2, b2] = await ports(); assert.notEqual(m2, m); assert.notEqual(b2, b);
+  [m, b] = [m2, b2];
+  await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" }); [m2, b2] = await ports(); assert.notEqual(m2, m); assert.equal(b2, b, "手动换主端口时备用端口留着给还没更新订阅的人用");
+  await api("POST", `/api/servers/${s.id}/action`, { action: "rotate_backup" }); assert.notEqual((await ports())[1], b); assert.equal((await ports())[0], m2);
+  await api("PATCH", `/api/routes/${rt(s, "reality").id}`, { enabled: false });
+  h = await hello(srvToken, { applied_version: 0 });
+  assert.ok(!h.config.routes.some((r) => r.kind.startsWith("reality")));
+  assert.ok(!(await list()).some((n) => n.includes("直连")));
+  await api("PATCH", `/api/routes/${rt(s, "reality").id}`, { enabled: true });
+  await api("PATCH", `/api/routes/${b0.id}`, { enabled: false });
+  assert.ok((await list()).includes("洛杉矶-直连") && !(await list()).includes("洛杉矶-直连备用"));
 });
 
 test("握手失败：标为直连不稳定，订阅保留直连、CDN 排前面，不换端口；恢复后直连回到最前", async () => {

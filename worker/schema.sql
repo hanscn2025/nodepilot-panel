@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS servers (
 CREATE TABLE IF NOT EXISTS routes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,                 -- reality / cf / hy2
+  kind TEXT NOT NULL,                 -- reality / reality2（备用直连端口）/ cf / cfws / hy2 / ss
   port INTEGER NOT NULL,
   params TEXT NOT NULL DEFAULT '{}',  -- reality: {sni, pbk, sid}  cf: {path}
   enabled INTEGER NOT NULL DEFAULT 1
