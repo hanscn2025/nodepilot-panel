@@ -18,7 +18,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.44.1";
+const PANEL_VERSION = "0.45.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -74,12 +74,15 @@ function b64(s) {
 }
 const ip4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
-// SOCKS5 落地：支持 socks5://用户:密码@主机:端口、主机:端口:用户:密码、用户:密码@主机:端口、主机:端口
+// 出口代理（SOCKS5 或 HTTP）：支持 socks5://、http:// 开头的链接，不带协议的按 SOCKS5：主机:端口:用户:密码、用户:密码@主机:端口、主机:端口
 const hostRe = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i;
-function parseSocks(str) {
-  let t = String(str || "").trim(), host, port, user = "", pass = "";
-  const m = t.match(/^socks(?:5h?|5)?:\/\/(?:([^:@]*)(?::([^@]*))?@)?([^:\/?#]+):(\d+)\/?(?:#.*)?$/i);
-  if (m) { user = decodeURIComponent(m[1] || ""); pass = decodeURIComponent(m[2] || ""); host = m[3]; port = m[4]; }
+const PROXY_HINT = "格式不对，支持 socks5://用户:密码@IP:端口、http://用户:密码@IP:端口 或 IP:端口:用户:密码";
+function parseProxy(str) {
+  let t = String(str || "").trim(), host, port, user = "", pass = "", proto = "socks";
+  const dec = (x) => { try { return decodeURIComponent(x || ""); } catch { return x; } };   // 密码里直接写了 % 的原样保留
+  const m = t.match(/^(socks(?:5h?)?|http):\/\/(?:([^:@]*)(?::(.*))?@)?([^:\/?#@]+):(\d+)\/?(?:#.*)?$/i);
+  if (m) { if (/^http$/i.test(m[1])) proto = "http"; user = dec(m[2]); pass = dec(m[3]); host = m[4]; port = m[5]; }
+  else if (t.includes("://")) return null;
   else if (/@/.test(t)) {
     const at = t.lastIndexOf("@"), cred = t.slice(0, at), hp = t.slice(at + 1).split(":");
     const i = cred.indexOf(":"); user = i < 0 ? cred : cred.slice(0, i); pass = i < 0 ? "" : cred.slice(i + 1);
@@ -92,7 +95,7 @@ function parseSocks(str) {
   host = String(host || "").toLowerCase(); port = +port;
   if (!(ip4.test(host) || hostRe.test(host)) || !(port > 0 && port < 65536)) return null;
   if (user.length > 255 || pass.length > 255) return null;
-  return { host, port, user, pass };
+  return { proto, host, port, user, pass };
 }
 const idList = (v) => [...new Set((Array.isArray(v) ? v : []).map(Number).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 200);
 const landFor = (l, uid) => JSON.parse(l.user_ids || "[]").includes(uid);
@@ -275,7 +278,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "18";
+const SCHEMA_V = "19";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -283,7 +286,7 @@ const ADD_COLS = [
   ["servers", "up INTEGER NOT NULL DEFAULT 0"], ["servers", "down INTEGER NOT NULL DEFAULT 0"],
   ["servers", "alerts TEXT NOT NULL DEFAULT '{}'"], ["servers", "target_info TEXT NOT NULL DEFAULT '{}'"],
   ["servers", "target_extra TEXT NOT NULL DEFAULT ''"],
-  ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"],
+  ["landings", "user_ids TEXT NOT NULL DEFAULT '[]'"], ["landings", "proto TEXT NOT NULL DEFAULT 'socks'"],
   ["servers", "upgrade_at INTEGER NOT NULL DEFAULT 0"],
   ["relays", "sub_url TEXT NOT NULL DEFAULT ''"], ["relays", "filter TEXT NOT NULL DEFAULT ''"],
   ["servers", "gp_info TEXT NOT NULL DEFAULT '{}'"],
@@ -449,7 +452,7 @@ async function state(env) {
     q("SELECT * FROM routes ORDER BY id"),
     q("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids,sub_info,last_at,reset_day,ip_limit FROM users ORDER BY id"),
     q("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?", today()),
-    q("SELECT id,server_id,name,host,port,user,pass,enabled,info,user_ids,salt FROM landings ORDER BY id"),
+    q("SELECT id,server_id,name,proto,host,port,user,pass,enabled,info,user_ids,salt FROM landings ORDER BY id"),
     q("SELECT * FROM relays ORDER BY id"),
     q("SELECT k, v FROM settings WHERE k NOT LIKE 'diag:%'"),
     q("SELECT name, seq FROM sqlite_sequence WHERE name IN ('checks','events')"),
@@ -853,14 +856,14 @@ async function admin(req, env, url) {
   if ((r = p.match(/^\/api\/servers\/(\d+)\/landings$/)) && m === "POST") {
     const s = await env.DB.prepare("SELECT id FROM servers WHERE id=?").bind(+r[1]).first();
     if (!s) return bad("没有这个节点", 404);
-    const x = parseSocks(body.link);
-    if (!x) return bad("格式不对，支持 socks5://用户:密码@IP:端口 或 IP:端口:用户:密码");
+    const x = parseProxy(body.link);
+    if (!x) return bad(PROXY_HINT);
     const n = (await env.DB.prepare("SELECT COUNT(*) c FROM landings WHERE server_id=?").bind(s.id).first()).c;
     if (n >= 20) return bad("最多 20 个出口代理");
     const name = String(body.name || "").trim().slice(0, 30) || `出口代理${n + 1}`;
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO landings (server_id,name,host,port,user,pass,salt,created_at,user_ids) VALUES (?,?,?,?,?,?,?,?,?)")
-        .bind(s.id, name, x.host, x.port, x.user, x.pass, randHex(8), now(), JSON.stringify(idList(body.user_ids))),
+      env.DB.prepare("INSERT INTO landings (server_id,name,proto,host,port,user,pass,salt,created_at,user_ids) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .bind(s.id, name, x.proto, x.host, x.port, x.user, x.pass, randHex(8), now(), JSON.stringify(idList(body.user_ids))),
       env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?").bind(JSON.stringify(["test_lands"]), s.id),
     ]);
     await event(env, s.id, `添加出口代理「${name}」${x.host}:${x.port}`);
@@ -879,11 +882,11 @@ async function admin(req, env, url) {
       const name = body.name != null ? String(body.name).trim().slice(0, 30) || l.name : l.name;
       const on = body.enabled == null ? l.enabled : body.enabled ? 1 : 0;
       let x = { host: l.host, port: l.port, user: l.user, pass: l.pass };
-      if (body.link) { x = parseSocks(body.link); if (!x) return bad("格式不对，支持 socks5://用户:密码@IP:端口 或 IP:端口:用户:密码"); }
-      const changed = on !== l.enabled || x.host !== l.host || x.port !== l.port || x.user !== l.user || x.pass !== l.pass;
+      if (body.link) { x = parseProxy(body.link); if (!x) return bad(PROXY_HINT); }
+      const changed = on !== l.enabled || x.proto !== l.proto || x.host !== l.host || x.port !== l.port || x.user !== l.user || x.pass !== l.pass;
       const uids = body.user_ids != null ? JSON.stringify(idList(body.user_ids)) : l.user_ids;
-      const st = [env.DB.prepare("UPDATE landings SET name=?,enabled=?,host=?,port=?,user=?,pass=?,info=?,user_ids=? WHERE id=?")
-        .bind(name, on, x.host, x.port, x.user, x.pass, changed ? "{}" : l.info, uids, l.id)];
+      const st = [env.DB.prepare("UPDATE landings SET name=?,enabled=?,proto=?,host=?,port=?,user=?,pass=?,info=?,user_ids=? WHERE id=?")
+        .bind(name, on, x.proto, x.host, x.port, x.user, x.pass, changed ? "{}" : l.info, uids, l.id)];
       if (changed) st.push(bump(true)); else if (uids !== l.user_ids) st.push(bump());
       await env.DB.batch(st);
       if (changed) await event(env, l.server_id, on !== l.enabled ? `${on ? "启用" : "停用"}出口代理「${name}」` : `修改出口代理「${name}」${x.host}:${x.port}`);
@@ -1469,7 +1472,7 @@ async function agentHello(req, env, s) {
       .filter((u) => userOn(u, s.id)).map(({ server_ids, ...u }) => u);
     const users = [...all];
     const srv = await env.DB.prepare("SELECT cf_host, target_extra FROM servers WHERE id=?").bind(s.id).first();
-    const lands = (await env.DB.prepare("SELECT id, host, port, user, pass, salt, user_ids FROM landings WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
+    const lands = (await env.DB.prepare("SELECT id, proto, host, port, user, pass, salt, user_ids FROM landings WHERE server_id=? AND enabled=1").bind(s.id).all()).results;
     for (const l of lands) for (const u of all.filter((x) => landFor(l, x.id))) users.push({ id: u.id, name: u.name, uuid: await landUuid(u, l), lid: l.id });
     // 本节点给别的节点做中转：端口转发到落地的直连 Reality 端口
     const relays_in = (await env.DB.prepare(`SELECT r.id, r.port, s.public_ip AS dest, rt.port AS dport FROM relays r

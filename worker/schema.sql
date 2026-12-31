@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS landings (
   salt TEXT NOT NULL,                  -- 派生节点 UUID 用，换了就让旧节点失效
   info TEXT NOT NULL DEFAULT '{}',     -- agent 检测结果：{ok, ip, ms, err, at}
   user_ids TEXT NOT NULL DEFAULT '[]', -- 哪些用户能用这个落地
+  proto TEXT NOT NULL DEFAULT 'socks', -- socks / http
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS landings_server ON landings(server_id);

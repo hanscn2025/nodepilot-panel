@@ -1183,7 +1183,7 @@ function nodeRelay(s) {
             menu([[l.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/landings/${l.id}`, { enabled: !l.enabled }); await refresh(); })],
               ["重新检测", nodeAct(s, "test_lands", "约 1 分钟后出结果")],
               "-", ["删除", () => confirmDlg("删除出口代理", `删除「${l.name}」？可用用户更新订阅后该节点消失。`, "删除", async () => { await api("DELETE", `/api/landings/${l.id}`); await refresh(); }), "danger"]]))))))))
-      : h("div", { class: "empty" }, "让指定用户经这个节点、再从第三方 SOCKS5（如住宅 IP）出去")),
+      : h("div", { class: "empty" }, "让指定用户经这个节点、再从第三方代理（如住宅 IP）出去")),
     s.relay_for.length ? card("为其他节点中转", null, h("div", { class: "card-b list" }, s.relay_for.map((x) => kv(h("span", {}, `${x.to}-${x.name}`), h("span", { class: "mono" }, `:${x.port}`))))) : null);
 }
 
@@ -1278,15 +1278,20 @@ function exitForm(l, s) {
   const node = h("select", { disabled: !!l }, S.servers.filter((x) => x.status !== "new").map((x) => h("option", { value: x.id, selected: x.id === s.id ? "" : null }, x.name)));
   const name = h("input", { value: l ? l.name : "", placeholder: "纽约住宅" });
   const link = h("input", { placeholder: l ? "留空保持不变" : "socks5://用户:密码@IP:端口" });
+  // 只列能用这个节点的用户
+  const picked = new Set(l ? l.user_ids : []), ubox = h("div", { style: "max-height:180px;overflow:auto" });
+  const draw = () => { const sid = l ? s.id : +node.value, us = S.users.filter((u) => !u.servers || u.servers.includes(sid));
+    ubox.replaceChildren(...(us.length ? us.map((u) => { const [c, box] = cb(picked.has(u.id), u.name); c.onchange = () => c.checked ? picked.add(u.id) : picked.delete(u.id); return box; }) : [h("span", { class: "mute sm" }, "还没有用户")])); };
+  node.addEventListener("change", draw); draw();
   dialog(l ? `编辑出口代理 · ${l.name}` : "添加出口代理", h("div", {},
     !l && field("经由节点", node),
     field("名称", name),
-    field("SOCKS5 地址", link, l ? `当前：${l.host}:${l.port}` : "也支持 IP:端口:用户:密码"),
-    !l && h("div", { class: "mute sm", style: "margin-top:12px" }, "添加后在用户详情的「可用线路」里给指定用户开启")),
+    field("代理地址", link, l ? `当前：${l.proto === "http" ? "HTTP" : "SOCKS5"} · ${l.host}:${l.port}` : "HTTP 代理用 http:// 开头；也支持 IP:端口:用户:密码（按 SOCKS5）"),
+    h("div", { class: "field" }, h("span", {}, "可用用户"), ubox)),
     [["取消"], [l ? "保存" : "添加", async () => {
-      if (l) await api("PATCH", `/api/landings/${l.id}`, { name: name.value, ...(link.value.trim() ? { link: link.value } : {}) });
-      else await api("POST", `/api/servers/${node.value}/landings`, { name: name.value, link: link.value, user_ids: [] });
-      await refresh(); goHash(nodeHref(l ? s.id : +node.value, "relay")); toast(l ? "已保存" : "已添加，到用户详情里给用户开启");
+      if (l) await api("PATCH", `/api/landings/${l.id}`, { name: name.value, user_ids: [...picked], ...(link.value.trim() ? { link: link.value } : {}) });
+      else await api("POST", `/api/servers/${node.value}/landings`, { name: name.value, link: link.value, user_ids: [...picked] });
+      await refresh(); goHash(nodeHref(l ? s.id : +node.value, "relay")); toast(l ? "已保存" : "已添加，约 1 分钟后出检测结果");
     }, "pri"]]);
 }
 

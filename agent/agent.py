@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.28.0"
+VERSION = "0.29.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -489,14 +489,14 @@ def build(cfg, state):
         inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": int(x["port"]), "protocol": "dokodemo-door",
                          "settings": {"address": x["dest"], "port": int(x["dport"]), "network": "tcp"}})
         extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
-    # SOCKS5 落地出口：派生用户的流量从对应落地出去
+    # 出口代理（SOCKS5 / HTTP）：派生用户的流量从对应落地出去
     outbounds = [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
     land_rules = []
     for l in cfg.get("lands") or []:
         srv = {"address": l["host"], "port": int(l["port"])}
         if l.get("user"):
             srv["users"] = [{"user": l["user"], "pass": l.get("pass", "")}]
-        outbounds.append({"tag": f"land-{l['id']}", "protocol": "socks", "settings": {"servers": [srv]}})
+        outbounds.append({"tag": f"land-{l['id']}", "protocol": "http" if l.get("proto") == "http" else "socks", "settings": {"servers": [srv]}})
         emails = [em(u) for u in users if u.get("lid") == l["id"]]
         if emails:
             land_rules.append({"type": "field", "user": emails, "outboundTag": f"land-{l['id']}"})
@@ -715,13 +715,33 @@ def report_traffic(panel, token):
 
 
 # ---------------- SOCKS5 落地检测 ----------------
+def proxy_err(code, stderr, has_user):
+    """curl 经代理失败的原因。97 是所有 SOCKS5 握手错误，要看文字才能分清"""
+    t = stderr.lower()
+    if code == 97:
+        if "rejected" in t:
+            return "用户名或密码错误"
+        if "no authentication method" in t:
+            return "代理不接受密码认证，可能要在商家后台加 IP 白名单" if has_user else "代理需要用户名和密码"
+        if "invalid version" in t:
+            return "不是 SOCKS5 代理，请改用 http:// 开头的地址"
+        return "代理拒绝了连接"
+    if code in (56, 7) and "407" in t:
+        return "用户名或密码错误"
+    if code == 56 and "connect tunnel failed" in t:
+        return "代理拒绝了连接"
+    return {5: "无法解析代理地址", 7: "无法连接代理", 28: "连接超时", 52: "代理没有响应，协议可能选错了",
+            56: "代理断开了连接，协议可能选错了"}.get(code, f"检测失败（curl 退出码 {code}）")
+
+
 def test_land(l):
     """直接经落地访问 ipify，拿到出口 IP 和耗时"""
-    cfgtxt = f'proxy = "socks5h://{l["host"]}:{int(l["port"])}"\n'
+    scheme = "http" if l.get("proto") == "http" else "socks5h"
+    cfgtxt = f'proxy = "{scheme}://{l["host"]}:{int(l["port"])}"\n'
     if l.get("user"):
         esc = lambda x: x.replace("\\", "\\\\").replace('"', '\\"')
         cfgtxt += f'proxy-user = "{esc(l["user"])}:{esc(l.get("pass", ""))}"\n'
-    r = subprocess.run(["curl", "-s", "-m", "12", "-K", "-", "-w", "\n%{http_code} %{time_total}", "https://api.ipify.org"],
+    r = subprocess.run(["curl", "-sS", "-m", "12", "-K", "-", "-w", "\n%{http_code} %{time_total}", "https://api.ipify.org"],
                        input=cfgtxt, capture_output=True, text=True)
     out = r.stdout.strip().splitlines()
     res = {"ok": False, "ip": "", "ms": 0, "err": "", "at": int(time.time() * 1000)}
@@ -730,7 +750,7 @@ def test_land(l):
         if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
             res.update(ok=True, ip=ip, ms=round(float(out[-1].split()[1]) * 1000))
             return res
-    res["err"] = {5: "无法解析代理地址", 7: "无法连接代理", 28: "连接超时", 97: "代理认证失败"}.get(r.returncode, f"检测失败（curl 退出码 {r.returncode}）")
+    res["err"] = proxy_err(r.returncode, r.stderr, bool(l.get("user")))
     return res
 
 

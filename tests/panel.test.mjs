@@ -153,6 +153,31 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
+test("出口代理：SOCKS5 / HTTP 链接、可用用户、改协议", async () => {
+  const s = (await state()).servers[0], url = `/api/servers/${s.id}/landings`, lands = async () => (await state()).servers[0].landings;
+  const add = (link, user_ids = []) => api("POST", url, { name: "测试出口", link, user_ids });
+  const cases = [["socks5://u:p@1.2.3.4:1080", "socks", "u", "p"], ["http://u:p%40x@1.2.3.4:8080", "http", "u", "p@x"], ["http://u:50%off@1.2.3.4:8080", "http", "u", "50%off"],
+    ["1.2.3.4:1080:u:p:q", "socks", "u", "p:q"], ["u:p@1.2.3.4:1080", "socks", "u", "p"], ["http://1.2.3.4:3128", "http", "", ""], ["socks5h://u:a@b@1.2.3.4:1080", "socks", "u", "a@b"]];
+  for (const [link, proto, user, pass] of cases) {
+    assert.equal((await add(link)).status, 200, link);
+    const l = (await lands()).at(-1);
+    assert.deepEqual([l.proto, l.user, l.pass, l.host], [proto, user, pass, "1.2.3.4"], link);
+    await api("DELETE", `/api/landings/${l.id}`);
+  }
+  for (const link of ["https://u:p@1.2.3.4:443", "ss://abc@1.2.3.4:1", "1.2.3.4", ""]) assert.equal((await add(link)).status, 400, link);
+
+  await add("http://u:p@1.2.3.4:8080", [user.id]);
+  const l = (await lands()).at(-1); assert.deepEqual(l.user_ids, [user.id]);
+  const h = await hello(srvToken, { applied_version: 0 });
+  assert.equal(h.config.lands.at(-1).proto, "http");
+  assert.ok(h.config.users.some((u) => u.lid === l.id && u.id === user.id));
+  assert.ok(names((await sub(user.sub_token, "v2ray")).data).includes("测试出口"));
+  await api("PATCH", `/api/landings/${l.id}`, { name: "测试出口", user_ids: [], link: "socks5://u:p@1.2.3.4:8080" });
+  const l2 = (await lands()).at(-1); assert.deepEqual([l2.proto, l2.user_ids], ["socks", []]);
+  assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("测试出口"));
+  await api("DELETE", `/api/landings/${l.id}`);
+});
+
 test("更换目标站：旧订阅还能用时，提醒里说明不用马上更新", async () => {
   const s = (await state()).servers[0], re = s.routes.find((x) => x.kind === "reality"), p = re.params;
   const go = async (to, keep) => { await hello(srvToken, { applied_version: s.version, keys: { [re.id]: { pbk: p.pbk, sni: to } }, targets: { last_switch: { from: "x", to, why: "测试", keep } } }); return (await state()).events[0].msg; };

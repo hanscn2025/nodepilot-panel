@@ -1,7 +1,7 @@
 """agent 单元测试：生成 Xray 配置、流量计数、CF 优选排序。不需要 root、Xray 或网络。
 运行：python3 -m unittest discover -s tests
 设置 XRAY_BIN=/path/to/xray 时，额外用真实 Xray 校验生成的配置（xray run -test）。"""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, socket, subprocess, sys, tempfile, threading, unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -206,6 +206,39 @@ class ApplyTest(unittest.TestCase):
         fail[0], running[0] = False, True
         go({**CFG, "users": one})
         self.assertEqual(go(), 1, "出口代理的派生用户还要改路由，重启")
+
+
+class ProxyTest(unittest.TestCase):
+    def test_http_outbound(self):
+        l = {"id": 9, "host": "1.2.3.4", "port": 8080, "user": "u", "pass": "p"}
+        out = lambda **k: next(o for o in build({**CFG, "lands": [{**l, **k}]})[0]["outbounds"] if o["tag"] == "land-9")
+        self.assertEqual((out(proto="http")["protocol"], out(proto="socks")["protocol"], out()["protocol"]), ("http", "socks", "socks"))
+        self.assertEqual(out(proto="http")["settings"]["servers"][0]["users"], [{"user": "u", "pass": "p"}])
+
+    def real(self, reply, **k):
+        """起一个假代理，用真实 curl 连，看报的原因对不对。reply：依次对每次收到的数据回什么，回完断开"""
+        srv = socket.create_server(("127.0.0.1", 0))
+        def run():
+            c, _ = srv.accept()
+            with c:
+                for r in reply:
+                    c.recv(4096); c.sendall(r)
+        t = threading.Thread(target=run, daemon=True); t.start()
+        r = agent.test_land({"host": "127.0.0.1", "port": srv.getsockname()[1], "user": "u", "pass": "p", **k})
+        t.join(5); srv.close()
+        self.assertFalse(r["ok"])
+        return r["err"]
+
+    @unittest.skipUnless(shutil.which("curl"), "没有 curl")
+    def test_reasons(self):
+        self.assertEqual(self.real([b"\x05\x02", b"\x01\x01"]), "用户名或密码错误")
+        self.assertIn("IP 白名单", self.real([b"\x05\xff"]))
+        self.assertEqual(self.real([b"\x05\xff"], user=""), "代理需要用户名和密码")
+        self.assertIn("http://", self.real([b"HTTP/1.1 400 Bad Request\r\n\r\n"]))
+        self.assertEqual(self.real([b"\x05\x00", b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00"]), "代理拒绝了连接")
+        self.assertEqual(self.real([b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"], proto="http"), "用户名或密码错误")
+        self.assertEqual(self.real([b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"], proto="http"), "代理拒绝了连接")
+        self.assertIn("协议可能选错了", self.real([b""], proto="http"))
 
 
 class TargetTest(unittest.TestCase):
