@@ -1,7 +1,7 @@
 """agent 单元测试：生成 Xray 配置、流量计数、CF 优选排序。不需要 root、Xray 或网络。
 运行：python3 -m unittest discover -s tests
 设置 XRAY_BIN=/path/to/xray 时，额外用真实 Xray 校验生成的配置（xray run -test）。"""
-import importlib.util, json, os, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -148,6 +148,42 @@ class BuildTest(unittest.TestCase):
             json.dump(c, open(p, "w"))
             r = subprocess.run([os.environ["XRAY_BIN"], "run", "-test", "-c", p], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class ApplyTest(unittest.TestCase):
+    def test_restart_only_when_changed(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        running, calls, fail = [True], [], [False]
+        def sh(*a, **k):
+            if a[:2] == ("systemctl", "restart"):
+                calls.append(a); running[0] = not fail[0]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        state = {"keys": {}}
+        def go(cfg=CFG):
+            calls.clear()
+            with mock.patch.multiple(agent, XRAY_CONF=f"{d}/x.json", XRAY_CONF_NEW=f"{d}/n.json", STATE=f"{d}/s.json", CERT=f"{d}/c", HY_CERT=f"{d}/h",
+                                     ensure_xray=mock.DEFAULT, for_xray=mock.DEFAULT, collect_traffic=mock.DEFAULT, open_firewall=mock.DEFAULT, sh=sh,
+                                     xray_running=lambda: running[0], gen_x25519=lambda: ("PRIV", "PUB"), pick_sni=lambda s: "www.microsoft.com",
+                                     ensure_cert=mock.DEFAULT, ensure_hy2_cert=lambda s: "AA"), mock.patch.object(agent.time, "sleep"):
+                agent.apply({"version": 1, **cfg}, state)
+            return len(calls)
+        self.assertEqual(go(), 1, "第一次要重启")
+        self.assertEqual(go({**CFG, "version": 2}), 0, "只有版本号变了，不重启")
+        self.assertEqual(state["applied_version"], 2)
+        self.assertEqual(go({**CFG, "users": CFG["users"][:1]}), 1, "用户变了要重启")
+        running[0] = False
+        self.assertEqual(go({**CFG, "users": CFG["users"][:1]}), 1, "没在运行就要拉起来")
+        with open(f"{d}/h", "w") as f: f.write("new cert")
+        self.assertEqual(go({**CFG, "users": CFG["users"][:1]}), 1, "证书换了要重启")
+        fail[0] = True
+        with self.assertRaises(RuntimeError): go()
+        fail[0], running[0] = False, True
+        self.assertEqual(go(), 1, "上次没重启成功，不能当作已生效")
+        state["xray_stopped"], running[0] = True, False
+        self.assertEqual(go({**CFG, "users": []}), 0, "手动停止的不启动")
+        state.pop("xray_stopped"); running[0] = True
+        self.assertEqual(go({**CFG, "users": []}), 1)
 
 
 class TrafficTest(unittest.TestCase):

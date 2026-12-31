@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.26.0"
+VERSION = "0.26.1"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -494,23 +494,38 @@ def build(cfg, state):
     }
 
 
+def conf_hash(conf):
+    """配置和证书内容的指纹：和正在运行的一样就不用重启 xray"""
+    h = hashlib.sha256(json.dumps(conf, sort_keys=True).encode())
+    for f in (CERT, HY_CERT):
+        if os.path.exists(f):
+            with open(f, "rb") as fh:
+                h.update(fh.read())
+    return h.hexdigest()
+
+
 def apply(cfg, state):
     ensure_xray()
     state["target_extra"] = [h for h in cfg.get("target_extra", []) if re.fullmatch(r"[a-z0-9.-]{4,100}", h)]
     conf = build(cfg, state)
+    want = conf_hash(conf)
     save(XRAY_CONF_NEW, conf, 0o600)
     for_xray(XRAY_CONF_NEW)
     t = sh(XRAY, "run", "-test", "-c", XRAY_CONF_NEW)
     if t.returncode:
         raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])
     os.replace(XRAY_CONF_NEW, XRAY_CONF)
-    if not state.get("xray_stopped"):           # 管理员手动停止了内核：只更新配置，不启动
+    done = state.pop("xray_conf", None)         # 正在运行的那份配置的指纹；重启成功后才写回
+    if done == want and xray_running():         # 内容没变（别的节点改了用户、升级 agent 等）：不重启，用户不断线
+        state["xray_conf"] = want
+    elif not state.get("xray_stopped"):         # 管理员手动停止了内核：只更新配置，不启动
         if xray_running():
             collect_traffic()                   # 重启会清零 xray 的计数，先把没读的流量收走
         sh("systemctl", "restart", XRAY_UNIT, check=True)
         time.sleep(2)
         if not xray_running():
             raise RuntimeError("xray 启动失败：" + sh("journalctl", "-u", XRAY_UNIT, "-n", "5", "--no-pager").stdout[-300:])
+        state["xray_conf"] = want
     open_firewall([(r["port"], "udp" if r["kind"] == "hy2" else "tcp") for r in cfg["routes"]] +
                   [(r["port"], "udp") for r in cfg["routes"] if r["kind"] == "ss"] +
                   [(int(x["port"]), "tcp") for x in cfg.get("relays_in") or []])
