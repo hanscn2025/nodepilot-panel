@@ -153,6 +153,13 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
+test("更换目标站：旧订阅还能用时，提醒里说明不用马上更新", async () => {
+  const s = (await state()).servers[0], re = s.routes.find((x) => x.kind === "reality"), p = re.params;
+  const go = async (to, keep) => { await hello(srvToken, { applied_version: s.version, keys: { [re.id]: { pbk: p.pbk, sni: to } }, targets: { last_switch: { from: "x", to, why: "测试", keep } } }); return (await state()).events[0].msg; };
+  assert.ok((await go("a.example.com", true)).endsWith("旧订阅 14 天内继续可用"));
+  assert.ok((await go(p.sni, false)).endsWith("客户端更新订阅后生效"));
+});
+
 test("备用直连端口：默认关；打开后进订阅；哪个端口被封只换哪个；主端口关了它也不生效", async () => {
   const get = async () => (await state()).servers[0], rt = (s, k) => s.routes.find((x) => x.kind === k);
   let s = await get(); const b0 = rt(s, "reality2");

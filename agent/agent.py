@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.27.0"
+VERSION = "0.28.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -43,9 +43,9 @@ GP_RETRY = 15 * 60           # 额度不够时多久后再试
 
 # Reality 伪装站点候选。要求：TLS1.3、支持 X25519MLKEM768（Xray 26.9.8+ 需要）、证书含该域名、支持 h2，
 # 并且在本机用临时 Reality 服务端+客户端真实连通过，才会采用。面板里还能加自定义候选。
-REALITY_SNI = ["www.microsoft.com", "www.apple.com", "swdist.apple.com", "www.icloud.com", "dl.google.com",
-               "www.amazon.com", "addons.mozilla.org", "www.nvidia.com", "www.cisco.com", "www.tesla.com",
-               "www.samsung.com", "www.intel.com", "www.oracle.com", "www.yahoo.com", "www.amd.com"]
+REALITY_SNI = ["dl.google.com", "www.amazon.com", "addons.mozilla.org", "www.nvidia.com", "www.cisco.com",
+               "www.tesla.com", "www.samsung.com", "www.intel.com", "www.oracle.com", "www.amd.com"]
+SNI_KEEP = 14 * 86400         # 换了伪装站点后，旧订阅里的站点名继续接受多久
 LAND_EVERY = 10 * 60          # 每 10 分钟检测一次 SOCKS5 落地
 TARGET_EVERY = 10 * 60        # 每 10 分钟检查一次当前伪装站点
 TARGET_FAILS = 3              # 连续失败几次就自动换
@@ -271,21 +271,23 @@ def free_port():
         return s.getsockname()[1]
 
 
-def real_test(host):
-    """在本机临时起 Reality 服务端 + 客户端，真的连一次，确认这个伪装站点能用"""
+def real_test(host, sni=None):
+    """在本机临时起 Reality 服务端 + 客户端，真的连一次，确认这个伪装站点能用。
+    sni：客户端用另一个站点名连（换站后还没更新订阅的用户），确认也能通"""
+    sni = sni or host
     import uuid as _uuid
     priv, pub = gen_x25519()
     uid, sp, cp = str(_uuid.uuid4()), free_port(), free_port()
     srv = {"log": {"loglevel": "none"}, "inbounds": [{"listen": "127.0.0.1", "port": sp, "protocol": "vless",
            "settings": {"decryption": "none", "clients": [{"id": uid, "flow": "xtls-rprx-vision"}]},
            "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-               "dest": f"{host}:443", "serverNames": [host], "privateKey": priv, "shortIds": ["a1b2"]}}}],
+               "dest": f"{host}:443", "serverNames": list(dict.fromkeys([host, sni])), "privateKey": priv, "shortIds": ["a1b2"]}}}],
            "outbounds": [{"protocol": "freedom"}]}
     cli = {"log": {"loglevel": "none"}, "inbounds": [{"listen": "127.0.0.1", "port": cp, "protocol": "socks"}],
            "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1", "port": sp,
                          "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
                          "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-                             "serverName": host, "fingerprint": "chrome", "publicKey": pub, "shortId": "a1b2"}}}]}
+                             "serverName": sni, "fingerprint": "chrome", "publicKey": pub, "shortId": "a1b2"}}}]}
     fs, fc = f"{STATE_DIR}/rt-s.json", f"{STATE_DIR}/rt-c.json"
     save(fs, srv); save(fc, cli)
     ps = subprocess.Popen([XRAY, "run", "-c", fs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -305,6 +307,11 @@ def real_test(host):
             except OSError: pass
 
 
+def risky_sni(host):
+    """Xray 警告会增加 IP 被封风险的站点（规则和 Xray 源码一致）：不自动选用，手动指定仍可以"""
+    return host.endswith((".ru", ".ir", ".cn")) or any(x in host for x in ("apple", "icloud", "microsoft"))
+
+
 def scan_targets(state):
     """检查全部候选，结果按延迟排序存进 state['targets']['candidates']"""
     hosts = list(dict.fromkeys(REALITY_SNI + state.get("target_extra", [])))
@@ -316,13 +323,28 @@ def scan_targets(state):
     return res
 
 
-def pick_sni(state, exclude=()):
-    """从候选里挑：检测通过 + 真实连通，按延迟优先"""
+def pick_sni(state, old=None):
+    """从候选里挑：检测通过 + 真实连通，按延迟优先。old 是正要换掉的站点：优先挑换过去后旧订阅还能用的"""
+    spare = None
     for c in scan_targets(state):
-        if c["ok"] and c["host"] not in exclude and real_test(c["host"]):
-            log(f"Reality 伪装站点：{c['host']}（{c['ms']}ms，真实测试通过）")
-            return c["host"]
+        if c["ok"] and c["host"] != old and not risky_sni(c["host"]) and real_test(c["host"]):
+            if not old or real_test(c["host"], old):
+                log(f"Reality 伪装站点：{c['host']}（{c['ms']}ms，真实测试通过）")
+                return c["host"]
+            spare = spare or c["host"]
+    if spare:
+        return spare
     raise RuntimeError("没有可用的 Reality 伪装站点")
+
+
+def switch_sni(k, t, new, why):
+    cur, keep = k["sni"], real_test(new, k["sni"])
+    k.pop("old", None); k.pop("old_until", None)
+    if keep:
+        k["old"], k["old_until"] = cur, int(time.time()) + SNI_KEEP
+    k["sni"], t["fails"] = new, 0
+    t["last_switch"] = {"from": cur, "to": new, "why": why, "keep": keep, "at": int(time.time() * 1000)}
+    log(f"伪装站点 {cur} → {new}（{why}）" + ("，旧订阅继续可用" if keep else ""))
 
 
 def check_targets(state, force_host=None):
@@ -333,22 +355,23 @@ def check_targets(state, force_host=None):
         if "priv" not in k:
             continue                      # 只处理 Reality
         cur = k["sni"]
+        if k.get("old") and time.time() > k.get("old_until", 0):
+            k.pop("old"); k.pop("old_until", None); changed = True
         if force_host and force_host != cur:
             if probe_target(force_host)["ok"] and real_test(force_host):
-                k["sni"], t["fails"], changed = force_host, 0, True
-                t["last_switch"] = {"from": cur, "to": force_host, "why": "手动指定", "at": int(time.time() * 1000)}
+                switch_sni(k, t, force_host, "手动指定"); changed = True
+                t["risk_done"] = True             # 以后手动选了有风险的站点，也尊重选择
             else:
                 t["last_error"] = f"{force_host} 没通过检测，未切换"
             continue
         r = probe_target(cur)
         t["current"] = {**r, "at": int(time.time() * 1000)}
         t["fails"] = 0 if r["ok"] else t.get("fails", 0) + 1
-        if t["fails"] >= TARGET_FAILS:
+        risk = risky_sni(cur) and not t.get("risk_done")      # 旧版本选的有风险的站点，自动换一次
+        if risk or t["fails"] >= TARGET_FAILS:
             try:
-                new = pick_sni(state, exclude=(cur,))
-                k["sni"], t["fails"], changed = new, 0, True
-                t["last_switch"] = {"from": cur, "to": new, "why": f"连续 {TARGET_FAILS} 次检测失败：{r['why']}", "at": int(time.time() * 1000)}
-                log(f"伪装站点 {cur} 连续失败，已换成 {new}")
+                switch_sni(k, t, pick_sni(state, cur), "原站点会增加 IP 被封的风险" if risk else f"连续 {TARGET_FAILS} 次检测失败：{r['why']}")
+                changed = t["risk_done"] = True
             except Exception as e:
                 t["last_error"] = str(e)
     return changed
@@ -417,7 +440,7 @@ def build(cfg, state):
                 "settings": {"decryption": "none", "clients": [
                     {"id": u["uuid"], "flow": "xtls-rprx-vision", "email": em(u)} for u in users]},
                 "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-                    "dest": f"{k['sni']}:443", "serverNames": [k["sni"]], "privateKey": k["priv"],
+                    "dest": f"{k['sni']}:443", "serverNames": [k["sni"]] + ([k["old"]] if k.get("old") else []), "privateKey": k["priv"],
                     "shortIds": [r["params"].get("sid", "")]}},
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
             })
@@ -1004,7 +1027,7 @@ def do_check(panel, token, state, ip):
     ports = [22] + direct
     ctrl = gp_start("www.baidu.com", 443, [{"country": "CN", "limit": 10}])
     # 按运营商挑不到足够探针时，退回到不分运营商的国内探针
-    sni = (state.get("keys", {}).get(str(reality.get("id"))) or {}).get("sni") or "www.microsoft.com"
+    sni = (state.get("keys", {}).get(str(reality.get("id"))) or {}).get("sni") or "www.intel.com"
     cn_start = lambda p: gp_start(ip, p, cn) or gp_start(ip, p, [{"country": "CN", "limit": 10}])
     # 直连端口在国内用握手测试（能测出“连得上但数据回不来”），22 端口和海外仍用 TCP 连接测试
     cn_tls = lambda p: gp_start_https(ip, p, cn, sni) or gp_start_https(ip, p, [{"country": "CN", "limit": 10}], sni)

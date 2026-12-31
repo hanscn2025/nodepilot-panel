@@ -208,6 +208,50 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(go(), 1, "出口代理的派生用户还要改路由，重启")
 
 
+class TargetTest(unittest.TestCase):
+    def go(self, state, compat=("b.com",), force=None, ok=lambda h: True):
+        """compat：换过去后旧订阅还能用的站点"""
+        with mock.patch.object(agent, "REALITY_SNI", ["www.apple.com", "a.com", "b.com"]), mock.patch.object(agent, "save"), \
+             mock.patch.object(agent, "probe_target", side_effect=lambda h: {"host": h, "ok": ok(h), "ms": {"www.apple.com": 1, "a.com": 2}.get(h, 3), "why": "" if ok(h) else "握手失败"}), \
+             mock.patch.object(agent, "real_test", side_effect=lambda h, sni=None: not sni or h in compat):
+            return agent.check_targets(state, force)
+
+    def key(self, sni):
+        return {"keys": {"1": {"priv": "P", "pbk": "B", "sni": sni}, "7": {"pbk": "B", "sni": sni}}}
+
+    def test_risky_list(self):
+        for h in ("www.microsoft.com", "swdist.apple.com", "www.icloud.com", "x.ru", "a.cn"): self.assertTrue(agent.risky_sni(h))
+        self.assertFalse([h for h in agent.REALITY_SNI if agent.risky_sni(h)])
+
+    def test_risky_switched_once_and_keeps_old(self):
+        st = self.key("www.microsoft.com")
+        self.assertTrue(self.go(st))
+        k = st["keys"]["1"]
+        self.assertEqual((k["sni"], k["old"]), ("b.com", "www.microsoft.com"), "跳过苹果和旧订阅用不了的 a.com")
+        self.assertTrue(st["targets"]["last_switch"]["keep"])
+        c, _ = build(state=st)
+        rs = next(i for i in c["inbounds"] if i["tag"] == "reality-1")["streamSettings"]["realitySettings"]
+        self.assertEqual((rs["dest"], rs["serverNames"]), ("b.com:443", ["b.com", "www.microsoft.com"]))
+        self.assertFalse(self.go(st), "不会反复换")
+        k["old_until"] = 1
+        self.assertTrue(self.go(st)); self.assertNotIn("old", k, "到期后不再接受旧站点名")
+        self.assertTrue(self.go(st, force="www.microsoft.com"))
+        self.assertFalse(self.go(st)); self.assertEqual(k["sni"], "www.microsoft.com", "手动选的不再自动换掉")
+
+    def test_no_compatible_site(self):
+        st = self.key("www.microsoft.com")
+        self.assertTrue(self.go(st, compat=()))
+        self.assertEqual(st["keys"]["1"]["sni"], "a.com"); self.assertNotIn("old", st["keys"]["1"])
+        self.assertFalse(st["targets"]["last_switch"]["keep"])
+
+    def test_normal_site_untouched_until_fails(self):
+        st = self.key("c.com")
+        self.assertFalse(self.go(st)); self.assertEqual(st["keys"]["1"]["sni"], "c.com")
+        bad = lambda h: h != "c.com"
+        self.assertEqual([self.go(st, ok=bad) for _ in range(3)], [False, False, True])
+        self.assertEqual(st["keys"]["1"]["sni"], "b.com")
+
+
 class TrafficTest(unittest.TestCase):
     def setUp(self):
         fd, self.tmp = tempfile.mkstemp(suffix=".json")
