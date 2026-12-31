@@ -132,3 +132,14 @@ CREATE TABLE IF NOT EXISTS relays (
 );
 CREATE INDEX IF NOT EXISTS relays_server ON relays(server_id);
 CREATE INDEX IF NOT EXISTS relays_via ON relays(via_id);
+
+-- 自动备份：每天一份（auto），恢复 / 导入前再存一份（pre），保留 30 天。data = base64(gzip(JSON))
+CREATE TABLE IF NOT EXISTS backups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  servers INTEGER NOT NULL DEFAULT 0,
+  users INTEGER NOT NULL DEFAULT 0,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS backups_at ON backups(kind, at);

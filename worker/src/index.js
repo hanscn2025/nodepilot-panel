@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.38.0";
+const PANEL_VERSION = "0.39.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -172,6 +172,7 @@ async function event(env, serverId, msg, alert = false) {
 }
 
 // Telegram 告警：面板“设置”里填了机器人令牌和 chat id 才会发
+const tgApi = (env) => env.TG_API || "https://api.telegram.org";   // TG_API 只在自动测试里用
 async function notify(env, serverId, msg) {
   const token = await setting(env, "tg_token"), chat = await setting(env, "tg_chat");
   if (!token || !chat) return { ok: false, error: "还没设置 Telegram" };
@@ -180,7 +181,7 @@ async function notify(env, serverId, msg) {
     const s = await env.DB.prepare("SELECT name FROM servers WHERE id=?").bind(serverId).first();
     if (s) name = `【${s.name}】`;
   }
-  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const r = await fetch(`${tgApi(env)}/bot${token}/sendMessage`, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ chat_id: chat, text: `NodePilot ${name}${msg}`, disable_web_page_preview: true }),
   });
@@ -245,7 +246,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "15";
+const SCHEMA_V = "16";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -434,6 +435,8 @@ async function state(env) {
   const gpToken = !!(await setting(env, "gp_token"));
   const twofa = !!(await setting(env, "totp_secret"));
   const statusKey = !!(await setting(env, "status_key"));
+  const backup = { on: !!(await setting(env, "bk_key")), sent: +(await setting(env, "bk_sent")) || 0, err: (await setting(env, "bk_err")) || "",
+    last: (await env.DB.prepare("SELECT at FROM backups WHERE kind='auto' ORDER BY at DESC LIMIT 1").first())?.at || 0 };
   const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
@@ -455,7 +458,7 @@ async function state(env) {
     s.month_users = new Set(mine.filter((r) => r.day >= month && r.user_id > 0 && r.b > 0).map((r) => r.user_id)).size;
   }
   for (const u of users) u.week = rows.filter((r) => r.user_id === u.id && r.day >= week).reduce((a, r) => a + r.b, 0);
-  return { servers, users, events, tg, cfToken, gpToken, statusKey, twofa, ver, trend, now: now() };
+  return { servers, users, events, tg, cfToken, gpToken, statusKey, twofa, ver, trend, now: now(), backup };
 }
 
 /* ---------------- 面板更新（经 GitHub） ----------------
@@ -534,12 +537,14 @@ async function runUpdate(env) {
    导出节点、线路、用户、加速线路、出口代理、CF 优选 IP 和设置；不含事件日志、检测记录、每日流量明细。
    登录密码、会话密钥、两步验证不导出也不导入：导入后仍用当前面板的密码登录。 */
 const BACKUP_TABLES = ["settings", "servers", "routes", "users", "landings", "relays", "cf_ips"];
-const BACKUP_SKIP = new Set(["pw", "status_key", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest", "xray_releases"]);
+const BACKUP_SKIP = new Set(["pw", "status_key", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest", "xray_releases",
+  "bk_key", "bk_sent", "bk_try", "bk_err"]);
 async function exportBackup(env) {
   const tables = {};
   for (const t of BACKUP_TABLES) {
     let rows = (await env.DB.prepare(`SELECT * FROM ${t}`).all()).results;
     if (t === "settings") rows = rows.filter((r) => !BACKUP_SKIP.has(r.k) && !r.k.startsWith("diag:"));
+    if (t === "servers") rows = rows.map(({ metrics, ...r }) => r);   // 近 15 分钟的资源曲线没必要备份
     tables[t] = rows;
   }
   return { app: "nodepilot", version: PANEL_VERSION, schema: SCHEMA_V, at: now(), tables };
@@ -567,9 +572,87 @@ async function importBackup(env, b) {
     }
   }
   st.push(env.DB.prepare("DELETE FROM checks"), env.DB.prepare("DELETE FROM traffic_daily"));   // 旧面板的检测记录和流量明细对不上新数据
-  st.push(env.DB.prepare("UPDATE servers SET version=version+1, applied_version=0"));   // 让每台 agent 重新拉一次配置
+  // 让每台 agent 重新拉一次配置：版本号用当前时间，保证比 agent 手里的大（只 +1 可能刚好撞上，agent 就不会更新）；
+  // 备份里没执行完的指令作废；心跳时间算刚刚，免得恢复旧备份后误报离线
+  st.push(env.DB.prepare("UPDATE servers SET version=?, applied_version=0, actions='[]', last_seen=CASE WHEN last_seen IS NULL THEN NULL ELSE ? END").bind(Math.floor(now() / 1000), now()));
   await env.DB.batch(st);   // 一个事务：要么全部导入，要么一点不改
   return counts;
+}
+
+/* ---------------- 自动备份 ----------------
+   面板里：每天一份，保留 30 天。Telegram：设了备份密码才发，每周一份加密文件，用来防 Cloudflare 账号或数据库丢失。
+   不存备份密码本身，只存由它派生的密钥（bk_key = {salt, key}）；加密文件里带 salt，恢复时输入密码即可解开 */
+const BACKUP_KEEP = 30 * 864e5, BACKUP_ITER = 100000;   // 100000 是 Workers 允许的上限
+const toB64 = (buf) => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); };
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const pipe = (data, t) => new Response(new Blob([data]).stream().pipeThrough(t)).arrayBuffer();
+const gzip = (s) => pipe(s, new CompressionStream("gzip"));
+const gunzip = async (u) => new TextDecoder().decode(await pipe(u, new DecompressionStream("gzip")));
+
+async function saveBackup(env, kind) {
+  const d = await exportBackup(env);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO backups (at, kind, servers, users, data) VALUES (?,?,?,?,?)")
+      .bind(d.at, kind, d.tables.servers.length, d.tables.users.length, toB64(await gzip(JSON.stringify(d)))),
+    env.DB.prepare("DELETE FROM backups WHERE at<?").bind(now() - BACKUP_KEEP),
+    env.DB.prepare("DELETE FROM backups WHERE kind='pre' AND id NOT IN (SELECT id FROM backups WHERE kind='pre' ORDER BY id DESC LIMIT 10)"),
+  ]);
+}
+const readBackup = async (row) => JSON.parse(await gunzip(fromB64(row.data)));
+
+const aesKey = (raw, use) => crypto.subtle.importKey("raw", raw, "AES-GCM", false, [use]);
+async function encryptBackup(d, k) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(unhex(k.key), "encrypt"), await gzip(JSON.stringify(d)));
+  return { app: "nodepilot-encrypted", v: 1, at: d.at, kdf: "PBKDF2-SHA256", iter: BACKUP_ITER, salt: k.salt, iv: toB64(iv), data: toB64(data) };
+}
+async function decryptBackup(f, password) {
+  if (!password) throw new Error("请输入备份密码");
+  if (f.v !== 1 || !/^[0-9a-f]{32}$/.test(f.salt || "") || typeof f.data !== "string" || typeof f.iv !== "string") throw new Error("加密备份文件不完整");
+  const key = await aesKey(unhex(await pbkdf2(String(password), f.salt, BACKUP_ITER)), "decrypt");
+  let raw;
+  try { raw = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64(f.iv) }, key, fromB64(f.data)); } catch { throw new Error("备份密码不对，或文件已损坏"); }
+  return JSON.parse(await gunzip(raw));
+}
+
+const bjDay = (t) => new Date(t + 8 * 3600e3).toISOString().slice(0, 10);
+async function sendBackup(env) {
+  const k = JSON.parse((await setting(env, "bk_key")) || "null"), token = await setting(env, "tg_token"), chat = await setting(env, "tg_chat");
+  if (!k) return { ok: false, error: "还没设置备份密码" };
+  if (!token || !chat) return { ok: false, error: "还没设置 Telegram" };
+  await setSetting(env, "bk_try", now());
+  let error = "";
+  try {
+    const f = new FormData();
+    f.append("chat_id", chat);
+    f.append("caption", "NodePilot 加密备份。在 设置 → 备份 导入，需要备份密码。");
+    f.append("document", new Blob([JSON.stringify(await encryptBackup(await exportBackup(env), k))], { type: "application/json" }), `nodepilot-backup-${bjDay(now())}.encrypted.json`);
+    const d = await fetch(`${tgApi(env)}/bot${token}/sendDocument`, { method: "POST", body: f, signal: AbortSignal.timeout(20000) }).then((r) => r.json());
+    if (!d.ok) error = d.description || "Telegram 拒绝了文件";
+  } catch { error = "连不上 Telegram"; }   // 不带原始错误：里面可能有机器人令牌
+  const old = await setting(env, "bk_err");
+  await setSetting(env, "bk_err", error || null);
+  if (!error) { await setSetting(env, "bk_sent", now()); return { ok: true }; }
+  if (!old) await event(env, null, `加密备份发送到 Telegram 失败：${error}`);
+  return { ok: false, error };
+}
+// 由定时任务每 5 分钟调用
+async function autoBackup(env) {
+  const last = await env.DB.prepare("SELECT at FROM backups WHERE kind='auto' ORDER BY at DESC LIMIT 1").first();
+  if (!last || bjDay(last.at) !== bjDay(now())) {
+    const n = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM servers)+(SELECT COUNT(*) FROM users) AS n").first();
+    if (n.n) await saveBackup(env, "auto");          // 空面板不备份
+  }
+  if (!(await setting(env, "bk_key")) || !(await setting(env, "tg_token")) || !(await setting(env, "tg_chat"))) return;
+  if (now() - (+(await setting(env, "bk_sent")) || 0) >= 7 * 864e5 && now() - (+(await setting(env, "bk_try")) || 0) >= 6 * 3600e3) await sendBackup(env);
+}
+// 恢复：先存一份当前数据，恢复错了还能退回来
+async function restoreBackup(env, d, from) {
+  if (!d || d.app !== "nodepilot" || !Array.isArray(d.tables?.servers) || !Array.isArray(d.tables?.users)) throw new Error("不是 NodePilot 的备份文件，或文件不完整");
+  await saveBackup(env, "pre");
+  const c = await importBackup(env, d);
+  await event(env, null, `${from}：${c.servers} 个节点、${c.users} 个用户、${c.relays || 0} 条加速线路、${c.landings || 0} 个出口代理`, true);
+  return c;
 }
 
 async function admin(req, env, url) {
@@ -972,10 +1055,34 @@ async function admin(req, env, url) {
       "content-disposition": `attachment; filename="nodepilot-backup-${day}.json"` } });
   }
   if (p === "/api/restore" && m === "POST") {
-    let counts;
-    try { counts = await importBackup(env, body); } catch (e) { return bad("导入失败：" + e.message); }
-    await event(env, null, `导入了备份：${counts.servers} 个节点、${counts.users} 个用户、${counts.relays || 0} 条加速线路、${counts.landings || 0} 个出口代理`, true);
-    return json({ ok: true, counts });
+    try {
+      const d = body.file?.app === "nodepilot-encrypted" ? await decryptBackup(body.file, body.password) : body;
+      return json({ ok: true, counts: await restoreBackup(env, d, "导入了备份") });
+    } catch (e) { return bad("导入失败：" + e.message); }
+  }
+  if (p === "/api/backups" && m === "GET")
+    return json({ list: (await env.DB.prepare("SELECT id, at, kind, servers, users, length(data)*3/4 AS size FROM backups ORDER BY at DESC, id DESC").all()).results });
+  if ((r = p.match(/^\/api\/backups\/(\d+)(\/restore)?$/)) && m === (r[2] ? "POST" : "GET")) {
+    const row = await env.DB.prepare("SELECT * FROM backups WHERE id=?").bind(+r[1]).first();
+    if (!row) return bad("这份备份已过期或不存在", 404);
+    const d = await readBackup(row);
+    if (r[2]) {
+      try { return json({ ok: true, counts: await restoreBackup(env, d, `恢复了 ${bjDay(row.at)} 的备份`) }); } catch (e) { return bad("恢复失败：" + e.message); }
+    }
+    await event(env, null, `下载了 ${bjDay(row.at)} 的备份`);
+    return new Response(JSON.stringify(d, null, 1), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+      "content-disposition": `attachment; filename="nodepilot-backup-${bjDay(row.at)}.json"` } });
+  }
+  if (p === "/api/settings/backup" && m === "POST") {
+    if (body.clear) { for (const k of ["bk_key", "bk_sent", "bk_try", "bk_err"]) await setSetting(env, k, null); await event(env, null, "停用了 Telegram 加密备份", true); return json({ ok: true }); }
+    if (body.password != null) {
+      if (String(body.password).length < 12) return bad("备份密码至少 12 位");
+      const salt = randHex(16);
+      await setSetting(env, "bk_key", JSON.stringify({ salt, key: await pbkdf2(String(body.password), salt, BACKUP_ITER) }));
+      await event(env, null, "设置了备份密码", true);
+    }
+    const x = await sendBackup(env);     // 设好后马上发一份，确认真的能收到
+    return x.ok ? json({ ok: true }) : bad("发送失败：" + x.error);
   }
   if (p === "/api/update/check" && m === "POST") { await xrayLatest(env, true); await xrayReleases(env, true); return json({ latest: await latestVersion(env, true) }); }
   if (p === "/api/update/config" && m === "POST") {
@@ -1239,14 +1346,17 @@ async function agentHello(req, env, s) {
   } else if (b.xray_running && alerts.xray) { delete alerts.xray; changed = true; await event(env, s.id, "Xray 已恢复运行", true); }
   if (changed) await env.DB.prepare("UPDATE servers SET alerts=? WHERE id=?").bind(JSON.stringify(alerts), s.id).run();
 
-  // agent 落后于面板自带的版本：自动让它升级（可在设置里关掉；6 小时内只试一次）
+  // agent 落后于面板自带的版本：自动让它升级（可在设置里关掉）。
+  // 面板刚更新时各地陆续生效，agent 可能下载到旧文件，升级完还是旧版：10 分钟后重试，试过 3 次再改成 6 小时一次
   const av = String(b.agent_version || "");
-  if (av && verLt(av, AGENT_LATEST) && !verLt(av, AGENT_SELF_UPGRADE) && now() - (s.upgrade_at || 0) > 6 * 3600e3
+  const upg = alerts.upg?.v === AGENT_LATEST ? alerts.upg.n : 0;
+  if (av && verLt(av, AGENT_LATEST) && !verLt(av, AGENT_SELF_UPGRADE) && now() - (s.upgrade_at || 0) > (upg > 0 && upg < 3 ? 10 * 60e3 : 6 * 3600e3)
       && (await setting(env, "agent_auto")) !== "0") {
     const acts = new Set(JSON.parse((await env.DB.prepare("SELECT actions FROM servers WHERE id=?").bind(s.id).first()).actions)); acts.add("upgrade");
-    await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), s.id).run();
-    await event(env, s.id, `Agent 自动升级：${av} → ${AGENT_LATEST}`);
-  }
+    await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=?, alerts=json_set(alerts,'$.upg',json(?)) WHERE id=?")
+      .bind(JSON.stringify([...acts]), now(), JSON.stringify({ v: AGENT_LATEST, n: upg + 1 }), s.id).run();
+    if (!upg) await event(env, s.id, `Agent 自动升级：${av} → ${AGENT_LATEST}`);
+  } else if (alerts.upg && av && !verLt(av, AGENT_LATEST)) await env.DB.prepare("UPDATE servers SET alerts=json_remove(alerts,'$.upg') WHERE id=?").bind(s.id).run();
   const cur = await env.DB.prepare("SELECT version, actions FROM servers WHERE id=?").bind(s.id).first();
   const out = { version: cur.version, actions: JSON.parse(cur.actions), gp_token: (await setting(env, "gp_token")) || "" };
   if (out.actions.length) await env.DB.prepare("UPDATE servers SET actions='[]' WHERE id=?").bind(s.id).run();
@@ -1413,6 +1523,7 @@ async function cron(env) {
   const old = new Date(now() - 120 * 86400 * 1000).toISOString().slice(0, 10);
   await env.DB.prepare("DELETE FROM traffic_daily WHERE day<?").bind(old).run();
   await env.DB.prepare("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)").run();
+  await autoBackup(env).catch((e) => console.log("自动备份失败", e.message));
 }
 
 async function agentCfIps(req, env, s) {

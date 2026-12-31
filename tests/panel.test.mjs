@@ -6,13 +6,16 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AGENT_VER = fs.readFileSync(path.join(ROOT, "agent", "agent.py"), "utf8").match(/^VERSION = "([\d.]+)"/m)[1];   // 当前最新 agent
 const PORT = 18900 + Math.floor(Math.random() * 90);
 const BASE = `http://127.0.0.1:${PORT}`;
-let dir, proc, cookie = "";
+let dir, proc, cookie = "", tg;
+const tgGot = [];   // 假 Telegram 收到的请求
 
 // ---------- 小工具 ----------
 async function call(method, p, body, { auth = true, agent, headers = {} } = {}) {
@@ -39,6 +42,8 @@ async function hello(token, extra = {}) {
 }
 
 before(async () => {
+  tg = http.createServer((q, s) => { const b = []; q.on("data", (d) => b.push(d)); q.on("end", () => { tgGot.push({ url: q.url, body: Buffer.concat(b).toString() }); s.setHeader("content-type", "application/json"); s.end('{"ok":true,"result":[]}'); }); });
+  await new Promise((r) => tg.listen(0, "127.0.0.1", r));
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "np-test-"));
   // 单独的配置：没有 .dev.vars（不预设密码），D1 用空的本地库
   fs.writeFileSync(path.join(dir, "wrangler.toml"), `name = "nodepilot-test"
@@ -51,7 +56,7 @@ database_name = "nodepilot-test"
 `);
   const [cmd, ...pre] = process.env.WRANGLER ? [process.env.WRANGLER] : ["npx", "--yes", "wrangler"];
   proc = spawn(cmd, [...pre, "dev", "-c", path.join(dir, "wrangler.toml"), "--port", String(PORT), "--ip", "127.0.0.1",
-    "--persist-to", path.join(dir, "state"), "--log-level", "error"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
+    "--persist-to", path.join(dir, "state"), "--log-level", "error", "--test-scheduled", "--var", `TG_API:http://127.0.0.1:${tg.address().port}`], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
   let out = ""; proc.stdout.on("data", (d) => (out += d)); proc.stderr.on("data", (d) => (out += d));
   for (let i = 0; i < 120; i++) {
     try { if ((await fetch(BASE + "/api/setup")).ok) return; } catch {}
@@ -59,7 +64,7 @@ database_name = "nodepilot-test"
   }
   throw new Error("wrangler dev 没起来：\n" + out.slice(-2000));
 });
-after(() => { proc?.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+after(() => { tg?.close(); tg?.closeAllConnections(); proc?.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 // ---------- 测试（按顺序，共用一个库） ----------
 let srvToken, srvId, user, user2;
@@ -284,7 +289,15 @@ test("agent 自动升级：≥0.14.0 的旧版本会收到升级指令，更旧�
   let h = await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version });
   assert.ok(h.actions.includes("upgrade"));
   h = await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version });
-  assert.ok(!h.actions.includes("upgrade"), "6 小时内不重复");
+  assert.ok(!h.actions.includes("upgrade"), "刚下发过，不重复");
+  // 升级后还是旧版：10 分钟后重试，3 次后改为 6 小时一次；活动只记一次
+  const back = async (min) => { const bk = (await api("GET", "/api/backup")).data; bk.tables.servers.find((x) => x.id === s.id).upgrade_at = Date.now() - min * 60e3;
+    assert.equal((await api("POST", "/api/restore", bk)).status, 200); return (await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version })).actions.includes("upgrade"); };
+  assert.equal(await back(9), false); assert.equal(await back(11), true); assert.equal(await back(11), true);
+  assert.equal(await back(11), false, "试过 3 次"); assert.equal(await back(361), true);
+  assert.equal((await state()).events.filter((e) => e.msg.startsWith("Agent 自动升级：0.14.0")).length, 1);
+  await hello(srvToken, { applied_version: s.version });
+  assert.equal((await state()).servers[0].alerts.upg, undefined, "升级成功后清掉计数");
   const r = await api("POST", "/api/servers", { name: "老节点" });
   h = await hello(r.data.token, { agent_version: "0.13.0" });
   assert.ok(!h.actions.includes("upgrade"));
@@ -438,6 +451,63 @@ test("用户节点范围：默认全部节点；指定后订阅和各节点配�
   n = names((await sub(u3.sub_token, "v2ray")).data);
   assert.equal(n.length, 0, "节点都删了，订阅为空");
   await api("DELETE", `/api/users/${u3.id}`);
+});
+
+test("自动备份：定时存一份、可下载和恢复；恢复前先存当前数据；加密文件要对的密码", async () => {
+  const cron = () => fetch(BASE + "/__scheduled?cron=*/5+*+*+*+*");
+  const get = async () => (await api("GET", "/api/backups")).data.list;
+  await cron();
+  for (let i = 0; i < 60 && !(await get()).length; i++) await new Promise((r) => setTimeout(r, 500));
+  await cron(); await new Promise((r) => setTimeout(r, 1500));
+  const list = await get();
+  const auto = list.filter((x) => x.kind === "auto");
+  assert.equal(auto.length, 1, "一天只存一份"); assert.ok(auto[0].servers >= 1 && auto[0].size > 0);
+  const file = (await api("GET", `/api/backups/${auto[0].id}`)).data;
+  assert.equal(file.app, "nodepilot"); assert.ok(!("metrics" in file.tables.servers[0]));
+
+  const before = await state(), v = before.servers[0].version;
+  const nu = (await api("POST", "/api/users", { name: "备份后新建" })).data;
+  await hello(srvToken, { applied_version: v + 1 });
+  assert.equal((await api("POST", `/api/backups/${auto[0].id}/restore`)).status, 200);
+  const after = await state();
+  assert.ok(!after.users.some((u) => u.id === nu.id));
+  assert.ok((await hello(srvToken, { applied_version: v + 1 })).config, "节点手里的版本更大也要重新拉配置");
+  const pre = (await api("GET", "/api/backups")).data.list.find((x) => x.kind === "pre");
+  assert.equal((await api("POST", `/api/backups/${pre.id}/restore`)).status, 200);
+  assert.ok((await state()).users.some((u) => u.id === nu.id), "能退回恢复之前");
+  await api("DELETE", `/api/users/${nu.id}`);
+  assert.equal((await api("GET", "/api/backups/99999")).status, 404);
+  assert.equal((await call("GET", "/api/backups", undefined, { auth: false })).status, 401);
+
+  // 加密文件：按面板的格式在这里加密一份，面板要能解开
+  const c = globalThis.crypto, salt = "00112233445566778899aabbccddeeff", iv = c.getRandomValues(new Uint8Array(12)), pw = "correct horse battery";
+  const base = await c.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+  const key = await c.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: Buffer.from(salt, "hex"), iterations: 100000 }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const data = await c.subtle.encrypt({ name: "AES-GCM", iv }, key, zlib.gzipSync(JSON.stringify(file)));
+  const enc = { app: "nodepilot-encrypted", v: 1, salt, iv: Buffer.from(iv).toString("base64"), data: Buffer.from(data).toString("base64") };
+  const bad = await api("POST", "/api/restore", { file: enc, password: "wrong password!" });
+  assert.equal(bad.status, 400); assert.match(bad.data.error, /密码不对/);
+  assert.equal((await api("POST", "/api/restore", { file: enc, password: pw })).status, 200);
+
+  // 没连 Telegram：密码太短不收；能设置但提示没发出去；状态不带密钥，备份文件也不带
+  assert.equal((await api("POST", "/api/settings/backup", { password: "short" })).status, 400);
+  assert.match((await api("POST", "/api/settings/backup", { password: pw })).data.error, /Telegram/);
+  // 连上（假的）Telegram：收到的是加密文件，用密码能还原
+  await api("POST", "/api/settings/telegram", { token: "123456:" + "a".repeat(35), chat: "42" });
+  assert.equal((await api("POST", "/api/settings/backup", { password: pw })).status, 200);
+  const up = tgGot.find((x) => x.url.endsWith("/sendDocument"));
+  assert.match(up.body, /encrypted\.json/);
+  const sentFile = JSON.parse(up.body.match(/\{"app":"nodepilot-encrypted".*\}/)[0]);
+  assert.ok(!up.body.includes(user.sub_token) && !up.body.includes(user.uuid), "没有明文");
+  assert.equal((await api("POST", "/api/restore", { file: sentFile, password: pw })).status, 200);
+  assert.ok((await state()).users.some((u) => u.sub_token === user.sub_token));
+  await api("POST", "/api/settings/telegram", { clear: true });
+  const st = await state();
+  assert.ok(st.backup.sent > 0 && !st.backup.err);
+  assert.equal(st.backup.on, true); assert.ok(!JSON.stringify(st).includes("bk_key"));
+  assert.ok(!(await api("GET", "/api/backup")).data.tables.settings.some((x) => x.k.startsWith("bk_")));
+  await api("POST", "/api/settings/backup", { clear: true });
+  assert.equal((await state()).backup.on, false);
 });
 
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
