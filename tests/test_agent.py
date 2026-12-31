@@ -151,6 +151,36 @@ class TrafficTest(unittest.TestCase):
         self.assertEqual(self.read(), agent.PENDING, "落盘，重启不丢")
         self.assertEqual(agent.load_pending(), agent.PENDING)
 
+    def test_active_users(self):
+        agent.ACTIVE.clear()
+        with self.stats([("user>>>u1>>>traffic>>>uplink", 5), ("user>>>u2-l9>>>traffic>>>downlink", 5),
+                         ("user>>>u3>>>traffic>>>uplink", 0), ("inbound>>>ss-5>>>traffic>>>uplink", 7)]):
+            agent.collect_traffic()
+        self.assertEqual(agent.active_users(), {"1": 0, "2": 0}, "没流量的、不属于用户的不算在线")
+        agent.ACTIVE["1"] -= 90
+        self.assertEqual(agent.active_users()["1"], 90)
+        agent.ACTIVE["1"] -= 600
+        self.assertEqual(agent.active_users(), {"2": 0}, "太久没用的不再上报")
+
+    def ips(self, users, rc=0):
+        out = json.dumps({"users": users}) if users is not None else ""
+        with mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], rc, out, "")):
+            return agent.online_ips()
+
+    def test_online_ips(self):
+        ip = lambda *a: [{"ip": x, "lastSeen": 1} for x in a]
+        self.assertEqual(self.ips([{"email": "u1", "ips": ip("1.1.1.1", "2.2.2.2")}, {"email": "u1-l9", "ips": ip("2.2.2.2", "3.3.3.3")},
+                                   {"email": "u2", "ips": ip("1.1.1.1", "[2001:db8::1]")}, {"email": "x", "ips": ip("9.9.9.9")}]),
+                         {"1": 3, "2": 1}, "派生用户算本人、去重；IPv4 和 IPv6 分开数取大的")
+        self.assertEqual(self.ips([]), {})
+        self.assertEqual(self.ips(None, 2), {}, "内核不支持时不报")
+
+    def test_cdn_real_ip(self):
+        c, _ = build()
+        for i in c["inbounds"]:
+            self.assertEqual("sockopt" in i.get("streamSettings", {}), i["tag"].startswith("cf"), "只有 CDN 线路采信 X-Forwarded-For")
+        self.assertTrue(c["policy"]["levels"]["0"]["statsUserOnline"])
+
     def test_report_clears_only_on_success(self):
         agent.PENDING.update({"1": {"up": 1, "down": 2}})
         with mock.patch.object(agent, "http", return_value=(500, b"")) as h:

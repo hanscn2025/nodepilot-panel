@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -386,6 +386,10 @@ def ensure_hy2_cert(sni):
     return ":".join(h[i:i + 2] for i in range(0, 64, 2))
 
 
+# CDN 线路的来源是 Cloudflare 的 IP，真实 IP 在 X-Forwarded-For 里；带 CF-Connecting-IP 才采信。只用来数在线 IP
+CF_XFF = {"trustedXForwardedFor": ["CF-Connecting-IP"]}
+
+
 def build(cfg, state):
     users = cfg["users"]
     # 流量统计按 email 区分用户；走落地的派生用户 email 带上落地编号，路由按它分流
@@ -415,7 +419,7 @@ def build(cfg, state):
                     {"id": u["uuid"], "email": em(u)} for u in users]},
                 "streamSettings": {"network": "xhttp", "security": "tls",
                                    "tlsSettings": {"alpn": ["h2", "http/1.1"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
-                                   "xhttpSettings": {"path": r["params"]["path"], "mode": "auto"}},
+                                   "xhttpSettings": {"path": r["params"]["path"], "mode": "auto"}, "sockopt": CF_XFF},
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
             })
         elif r["kind"] == "cfws":
@@ -425,7 +429,7 @@ def build(cfg, state):
                 "settings": {"decryption": "none", "clients": [{"id": u["uuid"], "email": em(u)} for u in users]},
                 "streamSettings": {"network": "ws", "security": "tls",
                                    "tlsSettings": {"alpn": ["http/1.1"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
-                                   "wsSettings": {"path": r["params"]["path"]}},
+                                   "wsSettings": {"path": r["params"]["path"]}, "sockopt": CF_XFF},
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
             })
         elif r["kind"] == "ss":
@@ -467,7 +471,7 @@ def build(cfg, state):
         "log": {"loglevel": "warning"},
         "stats": {},
         "api": {"tag": "api", "listen": f"127.0.0.1:{API_PORT}", "services": ["StatsService"]},
-        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True, "statsUserOnline": True}},
                    "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -562,6 +566,7 @@ def load_pending():
 
 
 PENDING = load_pending()
+ACTIVE = {}          # 用户 id -> 最近一次有流量的时间，随心跳报给面板显示在线状态
 
 
 def collect_traffic():
@@ -580,9 +585,37 @@ def collect_traffic():
                 key, direction = m.group(1), m.group(2)
             d = PENDING.setdefault(key, {"up": 0, "down": 0})
             d["up" if direction == "uplink" else "down"] += int(st["value"])
+            if key != "0":
+                ACTIVE[key] = time.time()
             got = True
     if got:
         save(TRAFFIC_FILE, PENDING)
+
+
+def active_users():
+    """最近 10 分钟有流量的用户：{用户 id: 几秒前}。报“几秒前”而不是时间点，VPS 时钟不准也不影响"""
+    t = time.time()
+    for k in [k for k, v in ACTIVE.items() if not 0 <= t - v < 600]:
+        del ACTIVE[k]
+    return {k: int(t - v) for k, v in ACTIVE.items()}
+
+
+def online_ips():
+    """每个用户同时在线的 IP 数。只报数量，IP 本身不离开 VPS。
+    同一台设备可能直连走 IPv4、CDN 走 IPv6，所以两种分开数、取大的。内核太旧不支持时返回空"""
+    r = sh(XRAY, "api", "statsonlineiplist", f"--server=127.0.0.1:{API_PORT}", "-all")
+    if r.returncode != 0 or not r.stdout.strip():
+        return {}
+    seen = {}
+    for u in json.loads(r.stdout).get("users") or []:
+        m = re.fullmatch(r"u(\d+)(?:-l\d+)?", u.get("email", ""))
+        if m:
+            seen.setdefault(m.group(1), set()).update(x["ip"].strip("[]") for x in u.get("ips") or [] if x.get("ip"))
+    out = {}
+    for k, ips in seen.items():
+        v6 = sum(":" in x for x in ips)
+        out[k] = max(v6, len(ips) - v6)
+    return out
 
 
 def report_traffic(panel, token):
@@ -1218,7 +1251,15 @@ def main():
             if time.time() - ip_at > 300 or not ip:          # 每 5 分钟查一次公网 IP，手动换 IP 后能很快识别
                 ip, ip_at = public_ip() or ip, time.time()
                 state["public_ip"] = ip
+            ips = {}
+            if xray_running():
+                try:
+                    ips = online_ips()
+                    collect_traffic()                       # 放在心跳前面，在线状态不用多等一轮
+                except Exception as e:
+                    log("读取流量失败：", e)
             hello = {
+                "active": active_users(), "ips": ips,
                 "agent_version": VERSION, "xray_version": xray_version(), "xray_running": xray_running(), "xray_stopped": bool(state.get("xray_stopped")),
                 "metrics": {"static": METRICS["static"], "hist": [[x["t"], x["cpu"], x["mem"], x["swap"], x["disk"], x["rx"], x["tx"], x["tcp"], x["udp"]] for x in METRICS["hist"]]},
                 "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
@@ -1285,8 +1326,6 @@ def main():
             if time.time() >= next_scan and os.path.exists(XRAY) and state.get("last_cfg"):
                 next_scan = time.time() + SCAN_EVERY
                 scan_targets(state); save(STATE, state)
-            if xray_running():
-                collect_traffic()
             if time.time() >= next_traffic:
                 next_traffic = time.time() + TRAFFIC_EVERY
                 report_traffic(panel, token)

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>我的订阅</title>
+<style>
+/*__THEME__*/
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.57 Inter,-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:560px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:16px}
+h1{font-size:20px;font-weight:600;margin:0;display:flex;align-items:center;gap:10px;color:var(--strong)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:var(--sh-card);padding:16px 20px}
+h2{font-size:14px;font-weight:600;margin:0 0 12px}
+.pill{font-size:12px;font-weight:400;padding:1px 8px;border-radius:4px;border:1px solid var(--ok-bd);background:var(--ok-bg);color:var(--ok-t)}
+.pill.bad{border-color:var(--bad-bd);background:var(--bad-bg);color:var(--bad-t)}
+.mute{color:var(--mute);font-size:13px}
+.big{font-size:26px;font-weight:600;letter-spacing:-.02em;color:var(--strong)}.big small{font-size:14px;font-weight:400;color:var(--mute);letter-spacing:0}
+.bar{height:6px;border-radius:3px;background:var(--hover);margin:10px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}.bar i.warn{background:var(--warn)}.bar i.bad{background:var(--bad)}
+.kv{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-top:1px solid var(--line2)}.kv:last-child{padding-bottom:0}
+.clients{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.client{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;color:inherit;text-decoration:none}.client:hover{border-color:var(--ctl-h)}
+.client img{width:36px;height:36px;border-radius:8px;flex:none}.client b{font-weight:500;display:block}.client span{font-size:12px;color:var(--mute)}
+.btn{height:36px;width:100%;border-radius:6px;border:1px solid var(--acc);background:var(--acc);color:var(--acc-fg);font:inherit;font-weight:500;cursor:pointer;margin-top:12px}
+.btn:hover{background:var(--acc-h)}
+.qr{background:#fff;padding:12px;border-radius:8px;width:192px;margin:0 auto;border:1px solid var(--line)}.qr:empty{display:none}
+ol{margin:0;padding-left:20px;line-height:1.9}
+@media (max-width:480px){.clients{grid-template-columns:1fr}.desk{display:none}}
+</style>
+</head>
+<body>
+<main id="m"></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
+<script>
+const D = __DATA__;
+/*__CLIENTS__*/
+const h = (t, a, ...c) => { const e = document.createElement(t); for (const [k, v] of Object.entries(a || {})) k.startsWith("on") ? e.addEventListener(k.slice(2), v) : e.setAttribute(k, v); e.append(...c.flat().filter((x) => x != null)); return e; };
+const fmt = (n) => { if (!n) return ["0", "B"]; const i = Math.min(4, Math.floor(Math.log(n) / Math.log(1024))); return [(n / 1024 ** i).toFixed(i > 1 ? 1 : 0), ["B", "KB", "MB", "GB", "TB"][i]]; };
+const date = (t) => new Date(t).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" });
+const url = location.origin + location.pathname, name = "NodePilot";
+const M = document.getElementById("m");
+if (!D) M.append(h("h1", {}, "链接已失效"), h("div", { class: "card mute" }, "请向提供者索取新的订阅链接。"));
+else {
+  const pct = D.quota ? Math.min(100, D.used / D.quota * 100) : 0, [n, u] = fmt(D.used), q = fmt(D.quota);
+  const st = D.blocked === "quota" ? "流量用尽" : D.blocked === "expired" ? "已过期" : "正常";
+  const kv = (k, v) => h("div", { class: "kv" }, h("span", { class: "mute" }, k), h("span", {}, v));
+  const copy = async (e) => { const b = e.currentTarget;
+    try { await navigator.clipboard.writeText(url); b.textContent = "已复制"; } catch { prompt("复制订阅链接", url); }
+    setTimeout(() => (b.textContent = "复制订阅链接"), 1500); };
+  const left = D.expire ? Math.ceil((D.expire - D.now) / 864e5) : 0;
+  M.append(
+    h("h1", {}, "我的订阅", h("span", { class: "pill" + (D.blocked ? " bad" : "") }, st)),
+    h("div", { class: "card" }, h("h2", {}, "用量"),
+      h("div", { class: "big" }, n, h("small", {}, ` ${u}${D.quota ? ` / ${q.join(" ")}` : ""}`)),
+      D.quota ? h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${pct}%` })) : h("div", { class: "mute", style: "margin-bottom:10px" }, "不限流量"),
+      kv("到期", D.expire ? `${date(D.expire)}${left > 0 ? ` · 剩 ${left} 天` : ""}` : "长期有效"),
+      D.reset ? kv("流量重置", `每月 ${D.reset} 日`) : null),
+    h("div", { class: "card" }, h("h2", {}, "导入客户端"),
+      h("div", { class: "clients" }, CLIENTS.map(([k, t, p, mk]) => h("a", { class: "client", href: mk(url, name) }, h("img", { src: CLIENT_ICON[k], alt: "" }), h("div", {}, h("b", {}, t), h("span", {}, p))))),
+      h("button", { class: "btn", onclick: copy }, "复制订阅链接")),
+    h("div", { class: "card desk" }, h("h2", {}, "手机扫码导入"), h("div", { class: "qr", id: "qr" })),
+    h("div", { class: "card" }, h("h2", {}, "连不上时"), h("ol", {}, h("li", {}, "在客户端里更新一次订阅"), h("li", {}, "换一个节点再试"), h("li", {}, "还不行就联系提供者"))));
+  addEventListener("load", () => { if (window.QRCode) new QRCode(document.getElementById("qr"), { text: url, width: 168, height: 168 }); else document.querySelector(".desk").remove(); });
+}
+</script>
+</body>
+</html>

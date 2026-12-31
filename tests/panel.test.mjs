@@ -537,6 +537,103 @@ test("订阅更新记录：记客户端和时间，线路变了标待更新，�
   await api("DELETE", `/api/users/${u.id}`);
 });
 
+test("在线状态：心跳里报最近有流量的用户，过一会儿变成上次使用", async () => {
+  const id = (await api("POST", "/api/users", { name: "在线测试" })).data.id;
+  const me = async () => (await state()).users.find((u) => u.id === id);
+  let u = await me();
+  assert.deepEqual(u.online, []); assert.equal(u.last_at, 0);
+  await hello(srvToken, { active: { [id]: 20, "0": 1, "abc": 1, "99999": -5 } });
+  u = await me();
+  assert.equal(u.online.length, 1); assert.ok(Math.abs(Date.now() - 20e3 - u.last_at) < 10e3);
+  await hello(srvToken, { active: { [id]: 400 } });
+  u = await me();
+  assert.deepEqual(u.online, []); assert.ok(Date.now() - u.last_at > 390e3);
+  await call("POST", "/api/agent/traffic", { items: [{ uid: id, up: 1, down: 1 }] }, { auth: false, agent: srvToken });
+  await hello(srvToken, {});   // 旧版 agent 不报 active
+  u = await me();
+  assert.deepEqual(u.online, []); assert.ok(Date.now() - u.last_at < 60e3, "按流量上报时间记上次使用");
+  await api("DELETE", `/api/users/${id}`);
+});
+
+test("流量按月重置：到日子清零并恢复用户，没到不动；当月没有这一天按月底", async () => {
+  const src = fs.readFileSync(path.join(ROOT, "worker/src/index.js"), "utf8");
+  const due = new Function("today", src.match(/function resetDue[\s\S]*?\n}/)[0] + "; return resetDue;")(() => "");
+  assert.equal(due(5, "2026-12-31"), "2026-12-05"); assert.equal(due(5, "2026-12-05"), "2026-12-05");
+  assert.equal(due(5, "2027-01-04"), "2026-12-05"); assert.equal(due(31, "2027-02-27"), "2027-01-31");
+  assert.equal(due(31, "2027-02-28"), "2027-02-28"); assert.equal(due(30, "2028-02-29"), "2028-02-29"); assert.equal(due(31, "2027-04-30"), "2027-04-30");
+
+  const id = (await api("POST", "/api/users", { name: "月重置" })).data.id;
+  const me = async () => (await state()).users.find((u) => u.id === id);
+  const cron = async () => { await fetch(BASE + "/__scheduled?cron=*/5+*+*+*+*"); await new Promise((r) => setTimeout(r, 2000)); };
+  await api("PATCH", `/api/users/${id}`, { quota_gb: 1, reset_day: 40 });
+  assert.equal((await me()).reset_day, 31, "超出范围的截到 31");
+  await api("PATCH", `/api/users/${id}`, { reset_day: 1 });
+  await call("POST", "/api/agent/traffic", { items: [{ uid: id, up: 0, down: 2 * 1024 ** 3 }] }, { auth: false, agent: srvToken });
+  await cron();
+  let u = await me();
+  assert.equal(u.blocked, "quota"); assert.ok(u.down > 0, "刚设置不会马上清零");
+  // 把上次重置改到很久以前，模拟到了日子
+  const b = (await api("GET", "/api/backup")).data;
+  b.tables.users.find((x) => x.id === id).reset_at = "2020-01-01";
+  assert.equal((await api("POST", "/api/restore", b)).status, 200);
+  await cron();
+  u = await me();
+  assert.equal(u.up + u.down, 0); assert.equal(u.blocked, "", "清零后自动恢复");
+  assert.ok((await state()).events.some((e) => e.msg.includes("「月重置」流量已按月重置，上个周期用了 2.0 GB")));
+  await call("POST", "/api/agent/traffic", { items: [{ uid: id, up: 0, down: 500 }] }, { auth: false, agent: srvToken });
+  await cron();
+  assert.equal((await me()).down, 500, "一个周期只清一次");
+  await api("DELETE", `/api/users/${id}`);
+});
+
+test("流量将尽、快到期、在线 IP 超限：各提醒一次", async () => {
+  const id = (await api("POST", "/api/users", { name: "提醒测试" })).data.id;
+  const cron = async () => { await fetch(BASE + "/__scheduled?cron=*/5+*+*+*+*"); await new Promise((r) => setTimeout(r, 2000)); };
+  const evs = async (t) => (await state()).events.filter((e) => e.msg.includes("提醒测试") && e.msg.includes(t)).length;
+  const me = async () => (await state()).users.find((u) => u.id === id);
+  await api("PATCH", `/api/users/${id}`, { quota_gb: 1, expire_at: Date.now() + 2.5 * 864e5, ip_limit: 2 });
+  await call("POST", "/api/agent/traffic", { items: [{ uid: id, up: 0, down: Math.round(0.855 * 1024 ** 3) }] }, { auth: false, agent: srvToken });
+  await cron(); await cron();
+  assert.equal(await evs("流量已用 85%"), 1); assert.equal(await evs("3 天后到期"), 1);
+  await api("PATCH", `/api/users/${id}`, { reset_traffic: true, expire_at: Date.now() + 30 * 864e5 }); await cron();
+  await call("POST", "/api/agent/traffic", { items: [{ uid: id, up: 0, down: Math.round(0.9 * 1024 ** 3) }] }, { auth: false, agent: srvToken });
+  await cron();
+  assert.equal(await evs("流量已用"), 2, "重置后新周期再提醒"); assert.equal(await evs("天后到期"), 1);
+
+  const beat = (n) => hello(srvToken, { active: { [id]: 5 }, ips: { [id]: n, "0": 9 } });
+  await beat(3);
+  assert.equal((await me()).ips, 3); assert.equal(await evs("IP 在线"), 0, "刚超过先不提醒");
+  // 把开始超限的时间改到 11 分钟前
+  const b = (await api("GET", "/api/backup")).data, sv = b.tables.servers.find((s) => s.id === srvId);
+  sv.online = JSON.stringify({ [id]: { t: Date.now(), n: 3, over: Date.now() - 660e3 } });
+  for (const s of b.tables.servers) s.online ||= "{}";
+  await api("POST", "/api/restore", b);
+  await beat(3); await beat(3);
+  assert.equal(await evs("同时有 3 个 IP 在线，超过上限 2"), 1);
+  await beat(2);
+  assert.equal((await me()).ips, 2);
+  await api("DELETE", `/api/users/${id}`);
+});
+
+test("用户自助页：浏览器打开看到页面，客户端照常拿到订阅", async () => {
+  const { id } = (await api("POST", "/api/users", { name: "</script>内部备注" })).data;
+  await api("PATCH", `/api/users/${id}`, { quota_gb: 10, reset_day: 5 });
+  const u = (await state()).users.find((x) => x.id === id);
+  const get = (tk, h) => fetch(`${BASE}/s/${tk}`, { headers: h });
+  const br = { "user-agent": "Mozilla/5.0 (iPhone) Safari/605", accept: "text/html,*/*" };
+  const r = await get(u.sub_token, br), html = await r.text();
+  assert.equal(r.status, 200); assert.match(r.headers.get("content-type"), /text\/html/); assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.ok(!/__(THEME|CLIENTS|DATA)__/.test(html) && html.includes("--panel:") && html.includes("shadowrocket:") && html.includes("sub://"), "模板都填上了");
+  assert.ok(!html.includes("内部备注") && !html.includes(u.uuid) && !html.includes("vless://"), "不泄露备注和节点密钥");
+  assert.match(html, /"quota":10737418240.*"reset":5/);
+  assert.deepEqual((await state()).users.find((x) => x.id === id).sub, [], "看页面不算更新订阅");
+  for (const h of [{ "user-agent": "v2rayN/7.1", accept: "text/html" }, { "user-agent": "Mozilla/5.0", accept: "*/*" }, { "user-agent": "clash-verge/v2" }])
+    assert.ok(!(await (await get(u.sub_token, h)).text()).startsWith("<!DOCTYPE"), JSON.stringify(h));
+  const no = await get("a".repeat(24), br);
+  assert.equal(no.status, 404); assert.match(await no.text(), /const D = null/);
+  await api("DELETE", `/api/users/${id}`);
+});
+
 test("状态缓存：新的检测记录、活动、优选 IP 马上能看到", async () => {
   const s = (await state()).servers.find((v) => v.last_seen);
   const n = (await state()).servers.find((v) => v.id === s.id).checks.length;

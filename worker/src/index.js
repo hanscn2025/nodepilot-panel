@@ -7,6 +7,7 @@
 
 import CHANGELOG from "./changelog.js";
 import UI from "./ui.html";
+import SUB_PAGE from "./sub.html";
 import AGENT from "../../agent/agent.py";
 import INSTALL from "../../agent/install.sh";
 import SCHEMA from "../schema.sql";
@@ -17,7 +18,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.40.0";
+const PANEL_VERSION = "0.41.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -230,6 +231,34 @@ async function setSetting(env, k, v) {
 }
 const today = () => new Date(now() + 8 * 3600 * 1000).toISOString().slice(0, 10);  // 北京时间的日期
 
+// 流量按月重置：算出最近一个该重置的日子（当月没有这一天就用月底），上次重置早于它就清零。面板停了几天也会补上
+function resetDue(day, t = today()) {
+  const [y, m, d] = t.split("-").map(Number);
+  const at = (yy, mm) => new Date(Date.UTC(yy, mm - 1, Math.min(day, new Date(Date.UTC(yy, mm, 0)).getUTCDate()))).toISOString().slice(0, 10);
+  const cur = at(y, m);
+  return t >= cur ? cur : m === 1 ? at(y - 1, 12) : at(y, m - 1);
+}
+async function resetTraffic(env) {
+  const users = (await env.DB.prepare("SELECT id, name, up, down, reset_day, reset_at FROM users WHERE reset_day>0").all()).results;
+  for (const u of users) {
+    if (u.reset_at >= resetDue(u.reset_day)) continue;
+    await env.DB.prepare("UPDATE users SET up=0, down=0, reset_at=? WHERE id=?").bind(today(), u.id).run();
+    await event(env, null, `用户「${u.name}」流量已按月重置，上个周期用了 ${((u.up + u.down) / 1024 ** 3).toFixed(1)} GB`);
+  }
+}
+
+// 流量用到 80%、3 天内到期：各提醒一次。加了额度、重置了流量或改了到期日后重新算
+async function warnUsers(env) {
+  for (const u of (await env.DB.prepare("SELECT id, name, up, down, quota, expire_at, warned FROM users WHERE enabled=1 AND blocked='' AND (quota>0 OR expire_at>0)").all()).results) {
+    const w = JSON.parse(u.warned || "{}"), pct = u.quota ? Math.floor((u.up + u.down) / u.quota * 100) : 0, left = u.expire_at ? Math.ceil((u.expire_at - now()) / 864e5) : 99;
+    const q = pct >= 80 ? 1 : 0, e = left <= 3 ? u.expire_at : 0;
+    if ((w.q || 0) === q && (w.e || 0) === e) continue;
+    await env.DB.prepare("UPDATE users SET warned=json_set(warned,'$.q',?,'$.e',?) WHERE id=?").bind(q, e, u.id).run();
+    if (q && !w.q) await event(env, null, `用户「${u.name}」流量已用 ${pct}%，剩 ${((u.quota - u.up - u.down) / 1024 ** 3).toFixed(1)} GB`, true);
+    if (e && w.e !== e) await event(env, null, `用户「${u.name}」${left} 天后到期（${bjDay(u.expire_at)}）`, true);
+  }
+}
+
 // 根据到期时间和流量限额，更新每个用户的暂停状态；有变化就让所有服务器重新拉配置
 async function refreshBlocked(env) {
   const users = (await env.DB.prepare("SELECT id, name, up, down, quota, expire_at, blocked FROM users").all()).results;
@@ -246,7 +275,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "17";
+const SCHEMA_V = "18";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -263,6 +292,10 @@ const ADD_COLS = [
   ["users", "server_ids TEXT NOT NULL DEFAULT ''"],
   ["servers", "cdn_info TEXT NOT NULL DEFAULT '{}'"],
   ["users", "sub_info TEXT NOT NULL DEFAULT '{}'"],
+  ["servers", "online TEXT NOT NULL DEFAULT '{}'"],
+  ["users", "last_at INTEGER NOT NULL DEFAULT 0"],
+  ["users", "reset_day INTEGER NOT NULL DEFAULT 0"], ["users", "reset_at TEXT NOT NULL DEFAULT ''"],
+  ["users", "ip_limit INTEGER NOT NULL DEFAULT 0"], ["users", "warned TEXT NOT NULL DEFAULT '{}'"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -414,7 +447,7 @@ async function state(env) {
   const [servers, routes, users, day, lands, rels, sets, seqs, bk] = (await env.DB.batch([
     q("SELECT * FROM servers ORDER BY id"),
     q("SELECT * FROM routes ORDER BY id"),
-    q("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids,sub_info FROM users ORDER BY id"),
+    q("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids,sub_info,last_at,reset_day,ip_limit FROM users ORDER BY id"),
     q("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?", today()),
     q("SELECT id,server_id,name,host,port,user,pass,enabled,info,user_ids,salt FROM landings ORDER BY id"),
     q("SELECT * FROM relays ORDER BY id"),
@@ -434,6 +467,15 @@ async function state(env) {
     u.today = day.filter((d) => d.user_id === u.id).reduce((a, d) => a + d.up + d.down, 0);
   }
   for (const l of lands) delete l.salt;
+  // 在线：最近 150 秒内有流量（agent 每分钟读一次、每分钟报一次，留一点余量）
+  for (const s of servers) { s.active = JSON.parse(s.online || "{}"); delete s.online; }
+  for (const u of users) {
+    const on = servers.map((s) => ({ name: s.name, t: 0, ...s.active[u.id] })), live = on.filter((x) => now() - x.t < 150e3);
+    u.online = live.map((x) => x.name);
+    u.ips = Math.max(0, ...live.map((x) => x.n || 0));   // 同一台设备可能同时连几个节点，取最多的那个节点，不相加
+    u.last_at = Math.max(u.last_at, ...on.map((x) => x.t));
+  }
+  for (const s of servers) delete s.active;
   for (const [i, s] of servers.entries()) {
     delete s.token_hash;
     s.landings = lands.filter((l) => l.server_id === s.id).map((l) => ({ ...l, info: JSON.parse(l.info || "{}"), user_ids: JSON.parse(l.user_ids || "[]") }));
@@ -477,7 +519,11 @@ async function state(env) {
     s.month = mine.filter((r) => r.day >= month).reduce((a, r) => a + r.b, 0);
     s.month_users = new Set(mine.filter((r) => r.day >= month && r.user_id > 0 && r.b > 0).map((r) => r.user_id)).size;
   }
-  for (const u of users) u.week = rows.filter((r) => r.user_id === u.id && r.day >= week).reduce((a, r) => a + r.b, 0);
+  for (const u of users) {
+    const mine = rows.filter((r) => r.user_id === u.id && r.b > 0);
+    u.week = mine.filter((r) => r.day >= week).reduce((a, r) => a + r.b, 0);
+    if (!u.last_at) u.last_day = mine.reduce((a, r) => (r.day > a ? r.day : a), "");   // 升级前没有精确时间，用流量明细里的日期
+  }
   return { servers, users, events, tg, cfToken, gpToken, statusKey, twofa, ver, trend, now: now(), backup };
 }
 
@@ -564,7 +610,7 @@ async function exportBackup(env) {
   for (const t of BACKUP_TABLES) {
     let rows = (await env.DB.prepare(`SELECT * FROM ${t}`).all()).results;
     if (t === "settings") rows = rows.filter((r) => !BACKUP_SKIP.has(r.k) && !r.k.startsWith("diag:"));
-    if (t === "servers") rows = rows.map(({ metrics, ...r }) => r);   // 近 15 分钟的资源曲线没必要备份
+    if (t === "servers") rows = rows.map(({ metrics, online, ...r }) => r);   // 近 15 分钟的资源曲线、在线状态没必要备份
     tables[t] = rows;
   }
   return { app: "nodepilot", version: PANEL_VERSION, schema: SCHEMA_V, at: now(), tables };
@@ -967,6 +1013,11 @@ async function admin(req, env, url) {
         await env.DB.prepare("UPDATE users SET quota=? WHERE id=?").bind(Math.round(gb * 1024 ** 3), id).run();
       }
       if (body.expire_at != null) await env.DB.prepare("UPDATE users SET expire_at=? WHERE id=?").bind(Math.max(0, +body.expire_at || 0), id).run();
+      if (body.ip_limit != null) await env.DB.prepare("UPDATE users SET ip_limit=? WHERE id=?").bind(Math.min(999, Math.max(0, Math.floor(+body.ip_limit) || 0)), id).run();
+      if (body.reset_day != null) {             // 改了重置日从今天重新算起，不会马上清零
+        const d = Math.min(31, Math.max(0, Math.floor(+body.reset_day) || 0));
+        await env.DB.prepare("UPDATE users SET reset_day=?, reset_at=? WHERE id=? AND reset_day!=?").bind(d, today(), id, d).run();
+      }
       if (body.reset_traffic) await env.DB.prepare("UPDATE users SET up=0, down=0 WHERE id=?").bind(id).run();
       if (body.servers !== undefined) {
         const sv = serverScope(body.servers);
@@ -1268,6 +1319,21 @@ function cdnDown(s) {
   return i.fails >= 2 && !Object.values(i.lines || {}).some((x) => x.ok);
 }
 
+// 同时在线 IP 数连续 10 分钟超过用户的上限才提醒（手机切换网络会短暂多算），同一个用户一天最多一次。只提醒，不断开
+async function watchIps(env, s, active) {
+  if (!Object.values(active).some((x) => x.n > 1)) return;
+  const old = JSON.parse(s.online || "{}");
+  for (const u of (await env.DB.prepare("SELECT id, name, ip_limit, warned FROM users WHERE ip_limit>0").all()).results) {
+    const x = active[u.id];
+    if (!x || !(x.n > u.ip_limit)) continue;
+    x.over = old[u.id]?.over || now();
+    const w = JSON.parse(u.warned || "{}");
+    if (now() - x.over < 600e3 || now() - (w.ip || 0) < 864e5) continue;
+    await env.DB.prepare("UPDATE users SET warned=json_set(warned,'$.ip',?) WHERE id=?").bind(now(), u.id).run();
+    await event(env, s.id, `用户「${u.name}」同时有 ${x.n} 个 IP 在线，超过上限 ${u.ip_limit}，订阅可能被转给了别人`, true);
+  }
+}
+
 async function agentHello(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const busy = new Set((Array.isArray(b.busy_ports) ? b.busy_ports : []).map(Number).filter(Number.isFinite));
@@ -1275,10 +1341,16 @@ async function agentHello(req, env, s) {
   const ipChanged = s.public_ip && pub && pub !== s.public_ip;
   // 服务器资源（CPU、内存、网速、连接数，近 15 分钟）随心跳一起写，不额外占写入额度
   const mt = b.metrics && typeof b.metrics === "object" ? JSON.stringify({ static: b.metrics.static || {}, hist: (Array.isArray(b.metrics.hist) ? b.metrics.hist : []).slice(-90) }) : null;
+  const active = {};   // 在线用户：{用户 id: 最近有流量的时间}
+  for (const [k, sec] of Object.entries(b.active && typeof b.active === "object" ? b.active : {}).slice(0, 500))
+    if (+k > 0 && Number.isInteger(+k) && +sec >= 0) active[+k] = { t: now() - Math.round(+sec * 1000) };
+  for (const [k, n] of Object.entries(b.ips && typeof b.ips === "object" ? b.ips : {}).slice(0, 500))
+    if (active[k] && Number.isInteger(+n) && +n > 0) active[k].n = +n;
+  await watchIps(env, s, active);
   await env.DB.prepare(`UPDATE servers SET last_seen=?, public_ip=?, agent_version=?, xray_version=?, xray_running=?,
-    applied_version=?, last_error=?, busy_ports=?, metrics=COALESCE(?, metrics), status=CASE WHEN status='new' THEN 'ok' ELSE status END WHERE id=?`)
+    applied_version=?, last_error=?, busy_ports=?, metrics=COALESCE(?, metrics), online=?, status=CASE WHEN status='new' THEN 'ok' ELSE status END WHERE id=?`)
     .bind(now(), pub, String(b.agent_version || ""), String(b.xray_version || ""), b.xray_running ? 1 : 0,
-      +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), mt && mt.length < 20000 ? mt : null, s.id).run();
+      +b.applied_version || 0, b.error ? String(b.error).slice(0, 500) : null, JSON.stringify([...busy]), mt && mt.length < 20000 ? mt : null, JSON.stringify(active), s.id).run();
   if (b.targets && typeof b.targets === "object") {
     const t = JSON.stringify(b.targets);   // agent 每次心跳都带，只有变了才写库（省 D1 写入额度）
     if (t.length < 8000 && t !== s.target_info) await env.DB.prepare("UPDATE servers SET target_info=? WHERE id=?").bind(t, s.id).run();
@@ -1509,7 +1581,7 @@ async function agentTraffic(req, env, s) {
   }
   for (const x of items) {
     su += x.up; sd += x.down;
-    st.push(env.DB.prepare("UPDATE users SET up=up+?, down=down+? WHERE id=?").bind(x.up, x.down, x.uid));
+    st.push(env.DB.prepare("UPDATE users SET up=up+?, down=down+?, last_at=? WHERE id=?").bind(x.up, x.down, now(), x.uid));
     st.push(env.DB.prepare(`INSERT INTO traffic_daily (day, server_id, user_id, up, down) VALUES (?,?,?,?,?)
       ON CONFLICT(day, server_id, user_id) DO UPDATE SET up=up+excluded.up, down=down+excluded.down`).bind(day, s.id, x.uid, x.up, x.down));
   }
@@ -1541,7 +1613,9 @@ async function cron(env) {
       await event(env, s.id, `节点离线（最后心跳 ${Math.round((now() - s.last_seen) / 60000)} 分钟前）`, true);
     }
   }
+  await resetTraffic(env);
   await refreshBlocked(env);
+  await warnUsers(env);
   const old = new Date(now() - 120 * 86400 * 1000).toISOString().slice(0, 10);
   await env.DB.prepare("DELETE FROM traffic_daily WHERE day<?").bind(old).run();
   await env.DB.prepare("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 1000").run();
@@ -1797,6 +1871,22 @@ async function logSub(env, u, ua) {
   await env.DB.prepare("UPDATE users SET sub_info=? WHERE id=?").bind(JSON.stringify(Object.fromEntries(keep)), u.id).run();
 }
 
+// 用浏览器打开订阅链接：显示用量、到期和一键导入，不返回节点配置。不显示用户名（那是管理员自己的备注）。
+// 配色、客户端图标和导入方式直接取自面板页面，只维护一份
+const pick = (re) => (UI.match(re) || [""])[0];
+const isBrowser = (req, url) => !url.searchParams.has("format") && /text\/html/.test(req.headers.get("accept") || "") && /mozilla/i.test(req.headers.get("user-agent") || "") && subApp(req.headers.get("user-agent")) === "";
+async function subPage(env, token) {
+  const u = await env.DB.prepare("SELECT up, down, quota, expire_at, blocked, reset_day FROM users WHERE sub_token=? AND enabled=1").bind(token).first();
+  const d = u && { used: u.up + u.down, quota: u.quota, expire: u.expire_at, blocked: u.blocked, reset: u.reset_day, now: now() };
+  const theme = pick(/:root\{[\s\S]*?\n\}/) + pick(/@media \(prefers-color-scheme:dark\)\{:root[\s\S]*?\n\}\}/);
+  const clients = pick(/const CLIENT_ICON = \{[\s\S]*?\n\};/) + "\nconst enc = encodeURIComponent;\n" + pick(/const CLIENTS = \[[\s\S]*?\n\];/);
+  const html = SUB_PAGE.replace("/*__THEME__*/", () => theme).replace("/*__CLIENTS__*/", () => clients).replace("__DATA__", () => JSON.stringify(d).replace(/</g, "\\u003c"));
+  return new Response(html, { status: u ? 200 : 404, headers: {
+    "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-robots-tag": "noindex", "x-frame-options": "DENY", "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  } });
+}
+
 async function subscription(env, token, fmt, subUrl, ua = "") {
   const u = await env.DB.prepare("SELECT * FROM users WHERE sub_token=? AND enabled=1").bind(token).first();
   if (!u) return null;
@@ -1832,6 +1922,7 @@ export default {
 
       let r;
       if ((r = p.match(/^\/s\/([A-Za-z0-9]{16,64})$/))) {
+        if (req.method === "GET" && isBrowser(req, url)) return subPage(env, r[1]);
         const sub = await subscription(env, r[1], subFormat(req, url), url.origin + url.pathname, req.headers.get("user-agent") || "");
         if (sub == null) return new Response("Not Found", { status: 404 });
         const hd = { "content-type": sub.type, "cache-control": "no-store", "profile-update-interval": "6", "subscription-userinfo": sub.info };

@@ -182,7 +182,8 @@ td.ops{white-space:nowrap;width:1%}
 .bar{height:6px;border-radius:999px;background:var(--hover);overflow:hidden;width:140px;margin-top:6px}
 .bar i{display:block;height:100%;background:var(--fg);border-radius:999px}
 .bar i.warn{background:var(--warn)}.bar i.bad{background:var(--bad)}
-.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--hover);color:var(--fg2);border:1px solid var(--line);flex:none}
+.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--hover);color:var(--fg2);border:1px solid var(--line);flex:none;position:relative}
+.avatar.on::after{content:"";position:absolute;right:-2px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:var(--ok);border:2px solid var(--panel)}
 .lrow{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line2)}
 .lrow:last-child{border-bottom:0}
 .step{display:flex;align-items:center;gap:14px;padding:16px 20px;border-bottom:1px solid var(--line2)}
@@ -337,7 +338,7 @@ select{appearance:auto}
   .ut tbody tr:hover td{background:none}
   .ut td{padding:0;border:0}
   .ut td.act{grid-column:1/-1}
-  .utu td:nth-child(3){order:1}.utu td:nth-child(2){order:2}.utu td:nth-child(6){order:3;grid-column:1/-1}.utu td.ops{order:4;grid-column:1/-1}
+  .utu td:nth-child(3){order:1}.utu td:nth-child(2){order:2}.utu td.use{order:3;grid-column:1/-1}.utu td.ops{order:4;grid-column:1/-1}
   .share{flex-direction:column;align-items:center}
   .att{padding:12px 16px;flex-wrap:wrap}.att>.sp{flex-basis:calc(100% - 36px)}.att .btn{margin-left:36px}
 }
@@ -373,6 +374,7 @@ select{appearance:auto}
 @media (max-width:760px){#pageBar{padding:12px 16px 0}.stat.res .rchart{width:calc(100% + 28px);margin:6px -14px 0}}
 .ucell{display:flex;align-items:center;gap:8px;min-width:110px}.ucell .mono{width:34px;text-align:right}.ucell .meter{flex:1;height:6px;display:block}
 .stat.res .mm:empty{display:none}
+@media (max-width:1399px){.utu .wide{display:none}}
 </style>
 </head>
 <body>
@@ -494,7 +496,7 @@ function fmtBytes(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i];
 }
-const fmtDate = (t) => new Date(t).toLocaleDateString("zh-CN");
+const fmtDate = (t) => new Date(t).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" });   // 到期日按北京时间算
 async function copy(text) { try { await navigator.clipboard.writeText(text); toast("已复制"); } catch (e) { prompt("复制：", text); } }
 const pill = (cls, text, plain) => h("span", { class: `pill ${cls}${plain ? " plain" : ""}` }, text);
 const btn = (label, onclick, cls = "", icon) => h("button", { class: "btn " + cls, onclick }, icon ? ic(icon) : null, label);
@@ -667,8 +669,17 @@ const kv = (k, v, cls) => h("div", { class: "kv" }, h("span", { class: "k" }, k)
 const dur = (ms) => { const m = Math.round(ms / 60000); return m < 60 ? `${Math.max(m, 1)} 分钟` : m < 1440 ? `${Math.round(m / 60)} 小时` : `${Math.round(m / 1440)} 天`; };
 const usedOf = (u) => u.up + u.down;
 const daysLeft = (u) => u.expire_at ? Math.ceil((u.expire_at - S.now) / 864e5) : null;
-// 按近 7 天日均，流量还能用几天
-const runOut = (u) => { const avg = (u.week || 0) / 7; return u.quota && avg > 0 ? Math.max(0, Math.ceil((u.quota - usedOf(u)) / avg)) : null; };
+// 下次按月重置的日期（北京时间）和还有几天；当月没有这一天就用月底
+const nextReset = (u) => {
+  if (!u.reset_day) return null;
+  const [y, m, d] = new Date(S.now + 8 * 3600e3).toISOString().slice(0, 10).split("-").map(Number);
+  const at = (mm) => Date.UTC(y, mm - 1, Math.min(u.reset_day, new Date(Date.UTC(y, mm, 0)).getUTCDate())), t0 = Date.UTC(y, m - 1, d);
+  const t = at(m) > t0 ? at(m) : at(m + 1), x = new Date(t);
+  return { label: `${x.getUTCMonth() + 1}/${x.getUTCDate()}`, days: Math.round((t - t0) / 864e5) };
+};
+// 按近 7 天日均，流量还能用几天；重置前用不完就不提
+const runOut = (u) => { const avg = (u.week || 0) / 7; if (!u.quota || !avg) return null; const d = Math.max(0, Math.ceil((u.quota - usedOf(u)) / avg)), r = nextReset(u); return r && d >= r.days ? null : d; };
+const lastUse = (u) => u.online.length ? `在线 · ${u.online.join("、")}${u.ips > 1 ? ` · ${u.ips} 个 IP` : ""}` : u.last_at ? `${ago(u.last_at)}使用` : u.last_day ? `${u.last_day.slice(5).replace("-", "/")} 使用` : "还没使用过";
 
 /* 概览 */
 // workers.dev 在国内大多打不开，订阅会更新失败；越早换成自己的域名越好（之后换，发出去的订阅链接要重发）
@@ -775,6 +786,7 @@ function attention() {
     if (u.blocked === "expired") { A("bad", `${u.name} 已过期`, `${fmtDate(u.expire_at)} 到期，已自动暂停。`, "续期", edit, "calendar"); continue; }
     if (u.quota && used / u.quota >= 0.8) { const d = runOut(u);
       A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit, "gauge"); }
+    if (u.ip_limit && u.ips > u.ip_limit) A("warn", `${u.name} 同时有 ${u.ips} 个 IP 在线`, `超过上限 ${u.ip_limit}，订阅可能被转给了别人。`, "查看", () => goHash(userHref(u.id)), "users");
     if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
   const old = S.users.filter((u) => u.enabled && !u.blocked && u.sub[0]?.stale && S.now - u.sub[0].at > 12 * 3600e3);   // 客户端一般 6 小时自动更新一次
@@ -1351,15 +1363,16 @@ function pageUsers() {
   setHead(`${S.users.length} 个用户`);
   const sum = h("div", { class: "card sumbar" },
     h("div", {}, h("div", { class: "l" }, "用户总数"), h("div", { class: "v" }, S.users.length)),
-    h("div", {}, h("div", { class: "l" }, "正常"), h("div", { class: "v" }, h("span", { class: "dot ok" }), S.users.filter((u) => st(u) === "ok" && !soon(u)).length)),
+    h("div", {}, h("div", { class: "l" }, "当前在线"), h("div", { class: "v" }, h("span", { class: "dot ok" }), S.users.filter((u) => u.online.length).length)),
     h("div", {}, h("div", { class: "l" }, "即将到期 / 流量将尽"), h("div", { class: "v" }, h("span", { class: "dot warn" }), S.users.filter(soon).length)),
     h("div", {}, h("div", { class: "l" }, "已暂停"), h("div", { class: "v" }, h("span", { class: "dot bad" }), S.users.filter((u) => u.enabled && u.blocked).length)),
     h("div", {}, h("div", { class: "l" }, "已停用"), h("div", { class: "v" }, h("span", { class: "dot" }), S.users.filter((u) => !u.enabled).length)),
     h("div", {}, h("div", { class: "l" }, "今日流量"), h("div", { class: "v" }, fmtBytes(S.users.reduce((a, u) => a + (u.today || 0), 0)))));
   if (!S.users.length) return h("div", { class: "stack" }, sum, h("div", { class: "card empty" }, h("div", {}, "新建用户后，把订阅分享给对方即可使用"), h("div", { style: "margin-top:14px" }, btn("新建用户", addUser, "pri", "plus"))));
   const rels = allRelays(), lands = allLands();
+  const extra = S.users.some((u) => u.servers || rels.some((r) => !r.all_users && r.user_ids.includes(u.id)) || lands.some((l) => l.user_ids.includes(u.id)));   // 都没有就不占一列
   const tbl = h("div", { class: "tw" }, h("table", { class: "ut utu" },
-    h("thead", {}, h("tr", {}, h("th", {}, "操作"), h("th", {}, "启用"), h("th", {}, "用户"), h("th", { class: "hide-m" }, "状态"), h("th", { class: "hide-t" }, "附加线路"), h("th", { class: "hide-t" }, "上次更新订阅"), h("th", {}, "流量"), h("th", { class: "hide-m" }, "到期"))),
+    h("thead", {}, h("tr", {}, h("th", {}, "操作"), h("th", {}, "启用"), h("th", {}, "用户"), h("th", { class: "hide-m" }, "状态"), extra ? h("th", { class: "hide-t wide" }, "附加线路") : null, h("th", { class: "hide-t" }, "上次更新订阅"), h("th", {}, "流量"), h("th", { class: "hide-m" }, "到期"))),
     h("tbody", {}, S.users.map((u) => {
       const [stT, sc] = userState(u), used = usedOf(u), pct = u.quota ? Math.min(100, used / u.quota * 100) : 0, left = daysLeft(u);
       const on = (sid) => !u.servers || u.servers.includes(sid);
@@ -1372,14 +1385,14 @@ function pageUsers() {
           h("button", { class: "ib", title: "编辑", "aria-label": "编辑", onclick: stop(() => editUser(u)) }, ic("edit")),
           h("button", { class: "ib danger", title: "删除", "aria-label": "删除", onclick: stop(() => confirmDlg("删除用户", `删除用户「${u.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/users/${u.id}`); await refresh(); })) }, ic("trash")))),
         h("td", { onclick: (e) => e.stopPropagation() }, sw(!!u.enabled, async () => { await api("PATCH", `/api/users/${u.id}`, { enabled: !u.enabled }); await refresh(); toast(u.enabled ? "已停用" : "已启用"); })),
-        h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "avatar" }, (u.name || "?").slice(0, 1).toUpperCase()),
+        h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "avatar" + (u.online.length ? " on" : "") }, (u.name || "?").slice(0, 1).toUpperCase()),
           h("div", {}, h("a", { class: "lk", href: userHref(u.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, u.name), h("div", { class: "mute sm nowrap" }, `今日 ${fmtBytes(u.today)}`)))),
-        h("td", { class: "hide-m" }, pill(sc, stT)),
-        h("td", { class: "hide-t" }, u.servers || nr || nl ? [u.servers ? h("span", { class: "tag" }, `节点 ${u.servers.length}`) : null, nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-m nowrap" }, pill(sc, stT), h("div", { class: "mute sm", style: "margin-top:3px", title: lastUse(u) }, u.online.length > 1 ? `在线 · ${u.online.length} 个节点${u.ips > 1 ? ` · ${u.ips} 个 IP` : ""}` : lastUse(u))),
+        !extra ? null : h("td", { class: "hide-t wide" }, u.servers || nr || nl ? [u.servers ? h("span", { class: "tag" }, `节点 ${u.servers.length}`) : null, nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
         h("td", { class: "hide-t nowrap" }, u.sub[0] ? [ago(u.sub[0].at), h("div", { class: "mute sm" }, u.sub[0].app, u.sub[0].stale ? h("span", { class: "tag org", style: "margin-left:6px" }, "待更新") : null)] : h("span", { class: "mute" }, "—")),
-        h("td", {}, h("div", { class: "nowrap" }, fmtBytes(used), h("span", { class: "mute" }, u.quota ? ` / ${fmtBytes(u.quota)}` : " / ∞")),
+        h("td", { class: "use" }, h("div", { class: "nowrap" }, fmtBytes(used), h("span", { class: "mute" }, u.quota ? ` / ${fmtBytes(u.quota)}` : " / ∞")),
           h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${u.quota ? pct : 0}%` }))),
-        h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag" }, "长期有效")));
+        h("td", { class: "hide-m nowrap" }, u.expire_at ? [h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : fmtDate(u.expire_at)), left > 0 ? h("div", { class: "mute sm", style: "margin-top:3px" }, `剩 ${left} 天`) : null]  : h("span", { class: "tag" }, "长期有效")));
     }))));
   return h("div", { class: "stack" }, sum, h("div", { class: "card" }, h("div", { class: "toolbar" }, btn("新建用户", addUser, "pri", "plus"), h("span", { class: "sp" }), searchBox("搜索用户", tbl)), tbl));
 }
@@ -1414,7 +1427,7 @@ function shareDialog(u) {
   dialog(`分享订阅 · ${u.name}`, h("div", {},
     h("div", { class: "share" }, box, h("div", { class: "sp", style: "min-width:0" },
       h("div", { class: "lbl" }, "订阅链接"), h("div", { class: "code mono", style: "font-size:12px" }, subUrl(u)),
-      h("div", { class: "mute sm", style: "margin-top:10px" }, "手机客户端扫码导入；电脑上复制链接，或点下方按钮一键导入。"))),
+      h("div", { class: "mute sm", style: "margin-top:10px" }, "把链接发给对方即可：用浏览器打开能看用量和一键导入，也可以直接粘贴到客户端。"))),
     h("div", { class: "lbl", style: "margin-top:20px" }, "一键导入"), clientTiles(u)),
     [["关闭"], ["复制链接", () => { copy(subUrl(u)); return false; }, "pri"]]);
   new QRCode(box, { text: subUrl(u), width: 168, height: 168 });
@@ -1424,7 +1437,7 @@ function pageUser(u) {
   if (!u) { setHead("这个用户已删除"); return h("div", { class: "card empty" }, h("a", { class: "btn", href: href("users") }, "返回用户列表")); }
   const [st, sc] = userState(u), used = usedOf(u), left = daysLeft(u), d = runOut(u), pct = u.quota ? used / u.quota * 100 : 0;
   setTitle("用户", href("users"), u.name, pill(sc, st));
-  setHead([`创建于 ${fmtDate(u.created_at)}`, u.expire_at ? (left <= 0 ? `${fmtDate(u.expire_at)} 已过期` : `${fmtDate(u.expire_at)} 到期（剩 ${left} 天）`) : "长期有效"].join(" · "),
+  setHead([lastUse(u), `创建于 ${fmtDate(u.created_at)}`, u.expire_at ? (left <= 0 ? `${fmtDate(u.expire_at)} 已过期` : `${fmtDate(u.expire_at)} 到期（剩 ${left} 天）`) : "长期有效"].join(" · "),
     btn("编辑", () => editUser(u)),
     menu([[u.enabled ? "停用" : "启用", act(async () => { await api("PATCH", `/api/users/${u.id}`, { enabled: !u.enabled }); await refresh(); })],
       ["重置订阅链接", () => confirmDlg("重置订阅链接", "旧链接和旧节点立即失效，需要把新链接重新分享给对方。", "重置", async () => { await api("POST", `/api/users/${u.id}/reset`); await refresh(); })],
@@ -1438,7 +1451,8 @@ function pageUser(u) {
       h("div", { class: "lbl", style: "margin-top:22px" }, "更新记录"),
       u.sub.length ? h("div", { class: "list" }, u.sub.map((x) => kv(x.app, h("span", { class: "row" }, x.stale ? pill("warn", "待更新") : null, ago(x.at))))) : h("div", { class: "mute sm" }, "还没有客户端更新过订阅"),
       h("div", { class: "mute sm", style: "margin-top:14px" }, "订阅按客户端自动生成对应格式；节点受限或更换 IP 后，客户端更新订阅即可。")));
-  const useCard = card("用量", h("span", { class: "mute sm" }, u.quota ? "本周期" : "累计"),
+  const nr = nextReset(u);
+  const useCard = card("用量", h("span", { class: "mute sm" }, nr ? `每月 ${u.reset_day} 日重置 · 下次 ${nr.label}` : "累计"),
     h("div", { class: "card-b" },
       h("div", { class: "row", style: "align-items:baseline" }, h("span", { class: "big" }, fmtBytes(used).split(" ")[0], h("small", {}, `${fmtBytes(used).split(" ")[1] || ""}${u.quota ? ` / ${fmtBytes(u.quota)}` : ""}`)),
         h("span", { class: "sp" }), u.quota ? h("span", { class: "sm " + (pct >= 100 ? "c-bad" : pct >= 80 ? "c-warn" : "mute") }, `已用 ${Math.floor(pct)}%`) : h("span", { class: "mute sm" }, "不限量")),
@@ -1510,6 +1524,9 @@ function editUser(u) {
   const name = h("input", { value: u.name });
   const quota = h("input", { type: "number", min: 0, step: 1, value: u.quota ? Math.round(u.quota / 1024 ** 3) : "", placeholder: "不限" });
   const exp = h("input", { type: "date", value: u.expire_at ? new Date(u.expire_at + 8 * 3600e3).toISOString().slice(0, 10) : "" });
+  const ipl = h("input", { type: "number", min: 0, step: 1, value: u.ip_limit || "", placeholder: "不限" });
+  const rday = h("select", {}, h("option", { value: 0 }, "不重置"), Array.from({ length: 31 }, (_, i) => h("option", { value: i + 1 }, `每月 ${i + 1} 日`)));
+  rday.value = String(u.reset_day || 0);
   const [reset, resetRow] = cb(false, `清零已用流量（当前 ${fmtBytes(usedOf(u))}）`);
   const [scopeEl, scope] = nodeScope(u.servers);
   dialog(`编辑用户 · ${u.name}`, h("div", {},
@@ -1517,10 +1534,13 @@ function editUser(u) {
     h("div", { class: "row", style: "align-items:flex-start" },
       h("div", { class: "sp" }, field("流量限额（GB）", quota, "留空表示不限")),
       h("div", { class: "sp" }, field("到期日", exp, "当天 24:00 到期，留空表示长期"))),
+    h("div", { class: "row", style: "align-items:flex-start" },
+      h("div", { class: "sp" }, field("流量自动重置", rday, "当月没有这一天时按月底")),
+      h("div", { class: "sp" }, field("同时在线 IP 上限", ipl, "超过时提醒，不会断开"))),
     resetRow),
     [["取消"], ["保存", async () => {
       const e = exp.value ? new Date(exp.value + "T23:59:59+08:00").getTime() : 0;
-      await api("PATCH", `/api/users/${u.id}`, { name: name.value, servers: scope(), quota_gb: +quota.value || 0, expire_at: e, reset_traffic: reset.checked });
+      await api("PATCH", `/api/users/${u.id}`, { name: name.value, servers: scope(), quota_gb: +quota.value || 0, expire_at: e, reset_traffic: reset.checked, reset_day: +rday.value, ip_limit: +ipl.value || 0 });
       await refresh(); toast("已保存");
     }, "pri"]]);
 }

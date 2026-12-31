@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS servers (
   gp_info TEXT NOT NULL DEFAULT '{}',      -- agent 上报的 Globalping 额度状态
   xray_stopped INTEGER NOT NULL DEFAULT 0, -- 管理员手动停止了 Xray（agent 不自动拉起）
   metrics TEXT NOT NULL DEFAULT '{}',      -- 服务器资源：静态信息 + 近 15 分钟样本（agent 随心跳上报）
+  online TEXT NOT NULL DEFAULT '{}',       -- 最近有流量的用户 {用户 id: {t: 时间, n: 在线 IP 数, over: 从何时起超限}}，agent 随心跳上报
   cdn_info TEXT NOT NULL DEFAULT '{}',     -- agent 上报的 CDN 线路检测结果 {host, at, dns, lines, err, fails}
   created_at INTEGER NOT NULL
 );
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS users (
   expire_at INTEGER NOT NULL DEFAULT 0,  -- 毫秒时间戳，0 = 不限
   blocked TEXT NOT NULL DEFAULT '',      -- '' / quota / expired
   server_ids TEXT NOT NULL DEFAULT '',   -- '' = 全部节点；否则节点 id 的 JSON 数组
+  last_at INTEGER NOT NULL DEFAULT 0,    -- 最近一次有流量
+  reset_day INTEGER NOT NULL DEFAULT 0,  -- 每月几日清零已用流量，0 = 不自动重置
+  reset_at TEXT NOT NULL DEFAULT '',     -- 上次重置的日期（北京时间）
+  ip_limit INTEGER NOT NULL DEFAULT 0,   -- 同时在线 IP 数超过多少就提醒，0 = 不提醒
+  warned TEXT NOT NULL DEFAULT '{}',     -- 已发过的提醒：{q: 流量将尽, e: 提醒过的到期时间, ip: 上次 IP 超限提醒时间}
   sub_info TEXT NOT NULL DEFAULT '{}'    -- 各客户端上次更新订阅：{客户端: {at, keys}}
 );
 
