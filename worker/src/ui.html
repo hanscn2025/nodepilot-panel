@@ -200,7 +200,7 @@ td.ops{white-space:nowrap;width:1%}
 .banner{display:flex;gap:12px;align-items:center;padding:10px 20px;font-size:13.5px;flex-wrap:wrap}
 
 .menu{position:relative;display:inline-block}
-.menu-l{position:absolute;right:0;top:calc(100% + 4px);min-width:180px;background:var(--pop);border-radius:8px;box-shadow:var(--shadow-lg);padding:4px;z-index:40}
+.menu-l{position:fixed;min-width:180px;background:var(--pop);border-radius:8px;box-shadow:var(--shadow-lg);padding:4px;z-index:40}
 .menu-l button{display:flex;width:100%;align-items:center;gap:8px;border:0;background:none;font:inherit;font-size:14px;color:var(--fg);padding:5px 12px;border-radius:4px;cursor:pointer;text-align:left;line-height:22px}
 .menu-l button:hover{background:var(--pop-h)}
 .menu-l button.danger{color:var(--bad-t)}.menu-l button.danger:hover{background:var(--bad-bg)}
@@ -521,11 +521,18 @@ function menu(items, label) {
     h("button", { class: it[2] || "", onclick: (e) => { list.classList.add("hide"); it[1](e); } }, it[0])));
   const b = h("button", { class: label ? "btn sm" : "btn icon sm", "aria-label": label || "更多", onclick: (e) => {
     e.stopPropagation(); document.querySelectorAll(".menu-l").forEach((m) => m !== list && m.classList.add("hide")); list.classList.toggle("hide");
+    if (list.classList.contains("hide")) return;
+    // 按按钮的位置固定在窗口上，不会被表格、卡片裁掉；下面放不下就往上开
+    const r = b.getBoundingClientRect(), H = list.offsetHeight, W = list.offsetWidth;
+    list.style.left = Math.max(8, Math.min(r.right - W, innerWidth - W - 8)) + "px";
+    list.style.top = (r.bottom + 4 + H > innerHeight - 8 && r.top - 4 - H > 8 ? r.top - 4 - H : r.bottom + 4) + "px";
   } }, label ? [ic("plus"), label, ic("down")] : ic("more"));
   wrap.append(b, list);
   return wrap;
 }
-document.addEventListener("click", () => document.querySelectorAll(".menu-l").forEach((m) => m.classList.add("hide")));
+const closeMenus = () => document.querySelectorAll(".menu-l").forEach((m) => m.classList.add("hide"));
+document.addEventListener("click", closeMenus);
+addEventListener("scroll", closeMenus, true); addEventListener("resize", closeMenus);
 
 /* ---------- 登录 ---------- */
 function showLogin() { $("#app").classList.add("hide"); $("#login").classList.remove("hide"); clearInterval(timer); $("#pw").focus(); }
