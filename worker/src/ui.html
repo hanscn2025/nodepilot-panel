@@ -342,12 +342,19 @@ select{appearance:auto}
   .share{flex-direction:column;align-items:center}
   .att{padding:12px 16px;flex-wrap:wrap}.att>.sp{flex-basis:calc(100% - 36px)}.att .btn{margin-left:36px}
 }
-.upd{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+.setw{max-width:920px}
+.srow{display:flex;align-items:center;gap:10px 24px;padding:16px 20px;flex-wrap:wrap}
+.srow+.srow,.rel+.srow{border-top:1px solid var(--line2)}
+.srow>.t{flex:1 1 150px;min-width:0}
+.srow>.t>div{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:14px;font-weight:500;color:var(--strong)}
+.srow>.t>small{display:block;margin-top:4px;font-size:13px;color:var(--mute);line-height:1.5;overflow-wrap:anywhere}
+.srow>.a{display:flex;align-items:center;gap:8px;flex:none}
+.evs{display:grid;grid-template-columns:72px minmax(0,1fr);gap:12px 24px;padding:16px 20px;font-size:14px}
+.evs>span:nth-child(odd){color:var(--mute)}
+.setw .rel{margin-top:0;padding:16px 20px;border-top:1px solid var(--line2)}
 .rel{margin-top:14px;display:flex;flex-direction:column;gap:14px}
 .rel-h{display:flex;align-items:baseline;gap:10px}
 .notes{margin:6px 0 0;padding-left:18px;color:var(--fg2);font-size:13.5px;line-height:1.7}
-.upd-cfg{border-left:1px solid var(--line);padding-left:28px}
-@media (max-width:1100px){.upd{grid-template-columns:minmax(0,1fr)}.upd-cfg{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:16px}}
 .xbar{display:flex;align-items:center;gap:10px;padding:12px 16px;margin-bottom:16px;flex-wrap:wrap}
 .xver{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 6px 0 8px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--fg);cursor:pointer;font:inherit}
 .xver:hover{border-color:var(--ctl-h)}.xver svg{width:13px;height:13px;color:var(--mute)}
@@ -1116,8 +1123,7 @@ function cdnRows(s) {
 function bakDialog(s, b) {
   const [c, box] = cb(!!b.enabled, "开启备用端口");
   dialog("直连备用端口", h("div", {}, box,
-    h("div", { class: "note" }, "主端口被封时，用户不用等更新订阅就能切换。订阅里会多一个「", `${s.name}-直连备用`, "」节点。"),
-    s.cf_host && cdnOn(s) ? h("div", { class: "note" }, "已有 CDN 线路，一般不需要开启") : null),
+    h("div", { class: "note" }, s.cf_host && cdnOn(s) ? "已有 CDN 线路，一般不需要开启" : "主端口被封时，不用更新订阅就能切换")),
     [["取消"], ["保存", async () => { if (c.checked === !!b.enabled) return;
       await api("PATCH", `/api/routes/${b.id}`, { enabled: c.checked }); await refresh(); toast(c.checked ? "已打开，约 1 分钟后生效" : "已关闭，约 1 分钟后生效"); }, "pri"]],
     b.enabled ? [["更换备用端口", async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "rotate_backup" }); await refresh(); toast("已更换，用户更新订阅后生效"); }]] : []);
@@ -1201,7 +1207,7 @@ function nodeActivity(s) {
 function nodeSettings(s) {
   const name = h("input", { value: s.name }), cfh = h("input", { value: s.cf_host || "", placeholder: "n1.example.com" });
   return h("div", { class: "sgrid" },
-    scard("基本信息", null, field("节点名称", name, "用于订阅中的节点名"), field("CDN 域名", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用"),
+    scard("基本信息", null, field("节点名称", name), field("CDN 域名", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用"),
       h("div", { class: "acts" }, btn("保存", act(async () => { await api("PATCH", `/api/servers/${s.id}`, { name: name.value, cf_host: cfh.value }); await refresh(); toast("已保存"); }), "pri"))),
     scard("Agent 与内核", agentOld(s) || xrayOld(s) ? pill("warn", "可升级") : s.agent_version ? pill("ok", "最新") : pill("idle", "未安装"),
       h("div", { class: "list" }, kv("Agent", h("span", { class: "mono" }, `${s.agent_version || "—"}${agentOld(s) ? ` → ${S.ver.agent}` : ""}`)),
@@ -1245,18 +1251,18 @@ function relayForm(landing, r, pick) {
     return L.public_ip && re ? `${L.public_ip}:${re.port}` : "等待节点上报"; };
   const draw = () => {
     box.replaceChildren(h("div", {},
-      !r && field("落地节点", land, "用户的出口 IP 所在节点"),
+      !r && field("落地节点", land),
       mode === "node" && field("中转节点", via),
       mode === "third" && h("div", {},
-        field("入口地址", entry, "格式：地址:端口"),
+        field("入口地址", entry),
         h("div", { class: "field" }, h("span", {}, "转发目标"),
           h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "code mono sp" }, target()), btn("复制", () => copy(target()), "sm")),
           h("small", {}, "填到转发服务后台；落地节点的直连端口将不再自动更换"))),
       mode === "air" && h("div", {},
         field("订阅链接", sub),
-        field("节点筛选（可选）", filter, "按节点名匹配，留空使用全部，自动选择延迟最低的节点"),
+        field("节点筛选（可选）", filter, "留空使用全部"),
         h("div", { class: "note", style: "margin-top:12px" }, "仅 Clash Meta 内核客户端可用：Clash Verge、FlClash、OpenClash")),
-      field("名称", name, "订阅中显示为「落地节点-名称」"),
+      field("名称", name),
       !r && h("div", { class: "mute sm", style: "margin-top:12px" }, "默认所有用户可用，可在用户详情里逐个关闭")));
   };
   land.addEventListener("change", draw);
@@ -1286,7 +1292,7 @@ function exitForm(l, s) {
   dialog(l ? `编辑出口代理 · ${l.name}` : "添加出口代理", h("div", {},
     !l && field("经由节点", node),
     field("名称", name),
-    field("代理地址", link, l ? `当前：${l.proto === "http" ? "HTTP" : "SOCKS5"} · ${l.host}:${l.port}` : "HTTP 代理用 http:// 开头；也支持 IP:端口:用户:密码（按 SOCKS5）"),
+    field("代理地址", link, l ? `当前：${l.proto === "http" ? "HTTP" : "SOCKS5"} · ${l.host}:${l.port}` : "HTTP 代理以 http:// 开头"),
     h("div", { class: "field" }, h("span", {}, "可用用户"), ubox)),
     [["取消"], [l ? "保存" : "添加", async () => {
       if (l) await api("PATCH", `/api/landings/${l.id}`, { name: name.value, user_ids: [...picked], ...(link.value.trim() ? { link: link.value } : {}) });
@@ -1297,7 +1303,7 @@ function exitForm(l, s) {
 
 function addNode() {
   const name = h("input", { placeholder: "洛杉矶" }), cfh = h("input", { placeholder: "n1.example.com" });
-  dialog("添加节点", h("div", {}, field("节点名称", name, "用于订阅中的节点名"), field("CDN 域名（可选）", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用")),
+  dialog("添加节点", h("div", {}, field("节点名称", name), field("CDN 域名（可选）", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用")),
     [["取消"], ["下一步", async () => { const d = await api("POST", "/api/servers", { name: name.value, cf_host: cfh.value }); await refresh(); setTimeout(() => showInstall(d.token, d.id), 0); }, "pri"]]);
   setTimeout(() => name.focus(), 50);
 }
@@ -1329,7 +1335,7 @@ function showInstall(token, id) {
 
 function editIps(s) {
   const ips = h("textarea", { rows: 6, placeholder: "留空使用自动优选" }, s.custom_ips.split(/\s+/).join("\n"));
-  dialog("手动指定 Cloudflare 优选 IP", field("IP 列表", ips, "每行一个，最多 20 个；留空恢复自动优选"),
+  dialog("手动指定 Cloudflare 优选 IP", field("IP 列表", ips, "每行一个，最多 20 个"),
     [["取消"], ["保存", async () => { await api("PATCH", `/api/servers/${s.id}`, { custom_ips: ips.value }); await refresh(); toast("已保存"); }, "pri"]]);
 }
 
@@ -1367,7 +1373,6 @@ function targetDialog(s) {
       t.current ? [h("span", { class: "k" }, "上次检查"), h("span", {}, `${t.current.ok ? "正常" : t.current.why} · ${ago(t.current.at)}`)] : null,
       t.last_switch ? [h("span", { class: "k" }, "上次切换"), h("span", {}, `${t.last_switch.from} → ${t.last_switch.to}（${t.last_switch.why}，${ago(t.last_switch.at)}）`)] : null),
     t.last_error ? h("div", { class: "note", style: "color:var(--bad)" }, t.last_error) : null,
-    h("div", { class: "note" }, "每 10 分钟检查，连续 3 次失败自动切换"),
     h("div", { class: "card tw", style: "margin-top:12px;max-height:280px;overflow:auto" },
       h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "站点"), h("th", {}, "延迟"), h("th", {}))),
         h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: 3, class: "mute" }, "暂无扫描结果"))))),
@@ -1522,7 +1527,7 @@ function nodeScope(cur) {
   const box = h("div", { class: "field" });
   const draw = () => box.replaceChildren(h("span", {}, "可用节点"),
     h("div", { class: "seg" }, [["all", "全部节点"], ["some", "指定节点"]].map(([k, t]) => h("button", { type: "button", class: k === mode ? "on" : "", onclick: () => { mode = k; draw(); } }, t))),
-    mode === "some" ? h("div", { style: "margin-top:4px" }, cbs.length ? cbs.map((x) => x[2]) : h("small", {}, "还没有节点")) : h("small", {}, "包含之后添加的节点"));
+    ...(mode === "some" ? [h("div", { style: "margin-top:4px" }, cbs.length ? cbs.map((x) => x[2]) : h("small", {}, "还没有节点"))] : []));
   draw();
   return [box, () => {
     if (mode === "all") return null;
@@ -1554,11 +1559,11 @@ function editUser(u) {
   dialog(`编辑用户 · ${u.name}`, h("div", {},
     field("用户名称", name), scopeEl,
     h("div", { class: "row", style: "align-items:flex-start" },
-      h("div", { class: "sp" }, field("流量限额（GB）", quota, "留空表示不限")),
-      h("div", { class: "sp" }, field("到期日", exp, "当天 24:00 到期，留空表示长期"))),
+      h("div", { style: "flex:1 1 0;min-width:0" }, field("流量限额（GB）", quota)),
+      h("div", { style: "flex:1 1 0;min-width:0" }, field("到期日", exp))),
     h("div", { class: "row", style: "align-items:flex-start" },
-      h("div", { class: "sp" }, field("流量自动重置", rday, "当月没有这一天时按月底")),
-      h("div", { class: "sp" }, field("同时在线 IP 上限", ipl, "超过时提醒，不会断开"))),
+      h("div", { style: "flex:1 1 0;min-width:0" }, field("流量自动重置", rday)),
+      h("div", { style: "flex:1 1 0;min-width:0" }, field("在线 IP 超过几个时提醒", ipl))),
     resetRow),
     [["取消"], ["保存", async () => {
       const e = exp.value ? new Date(exp.value + "T23:59:59+08:00").getTime() : 0;
@@ -1595,7 +1600,7 @@ function pageLogs() {
     g.map((e) => evRow(e)))));
 }
 
-/* 设置：左侧分类 + 右侧卡片网格 */
+/* 设置：顶部分类 + 单列设置行（左边名称和现状，右边一个按钮，表单都在弹窗里） */
 const SET_TABS = {
   security: ["账号安全", "lock"],
   notify: ["通知", "bell"],
@@ -1620,44 +1625,64 @@ function pageSettings() {
   return h("div", {},
     h("nav", { class: "tabs", "aria-label": "设置分类" }, Object.entries(SET_TABS).map(([k, [t, i]]) =>
       h("a", { class: "tab" + (k === SET_TAB ? " on" : ""), href: href("settings", k) }, ic(i), t))),
-    body);
+    h("div", { class: "setw stack" }, body));
 }
+// 设置行：名称 + 状态 / 一句现状 / 右侧操作
+const srow = (title, state, desc, ...acts) => h("div", { class: "srow" }, h("div", { class: "t" }, h("div", {}, title, state), desc ? h("small", {}, desc) : null), h("div", { class: "a" }, acts));
+const scards = (title, ...rows) => h("div", { class: "card" }, title ? h("div", { class: "card-h" }, h("h3", {}, title)) : null, rows);
+const saved = async (msg) => { await refresh(); render(true); toast(msg); };
+// 弹窗左下角的“清除 / 停用”：换成确认框，不关弹窗
+const askClear = (label, title, text, fn) => [label, () => { confirmDlg(title, text, label, fn); return false; }, "ghost danger"];
+const tip = (t) => h("p", { class: "mute sm", style: "margin:14px 0 0" }, t);
 const scard = (title, state, ...body) => h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, title), h("span", { class: "sp" }), state), h("div", { class: "card-b" }, body));
 
 function setSecurity() {
-  setHead(S.twofa ? "两步验证已开启" : "两步验证未开启");
-  const oldPw = h("input", { type: "password", autocomplete: "current-password" }), newPw = h("input", { type: "password", autocomplete: "new-password" });
-  const tfBox = h("div", {});
-  renderTwofa(tfBox);
-  return h("div", { class: "sgrid" },
-    scard("登录密码", null,
-      field("当前密码", oldPw), field("新密码", newPw, "至少 10 位"),
-      h("div", { class: "acts" }, btn("修改密码", act(async () => { await api("POST", "/api/password", { old: oldPw.value, new: newPw.value }); oldPw.value = newPw.value = ""; toast("密码已修改"); }), "pri"))),
-    scard("两步验证", S.twofa ? pill("ok", "已开启") : pill("warn", "未开启"), tfBox),
-    scard("登录会话", null,
-      h("div", { class: "mute sm" }, "使其他设备上的登录全部失效，当前设备不受影响。"),
-      h("div", { class: "acts" }, btn("退出其他设备", () => confirmDlg("退出其他设备", "其他所有设备将需要重新登录。", "确定", async () => { await api("POST", "/api/sessions/revoke"); toast("其他设备已退出"); })))));
+  return scards(null,
+    srow("登录密码", null, null, btn("修改", pwDialog)),
+    srow("两步验证", S.twofa ? pill("ok", "已开启") : pill("warn", "未开启"), "登录时额外输入验证器 App 的动态码",
+      S.twofa ? btn("关闭", twofaOff) : btn("开启", act(twofaOn), "pri")),
+    srow("其他设备", null, "退出后需要重新登录，当前设备不受影响",
+      btn("全部退出", () => confirmDlg("退出其他设备", "其他所有设备将需要重新登录。", "退出", async () => { await api("POST", "/api/sessions/revoke"); toast("其他设备已退出"); }))));
+}
+function pwDialog() {
+  const a = h("input", { type: "password", autocomplete: "current-password" }), b = h("input", { type: "password", autocomplete: "new-password", placeholder: "至少 10 位" });
+  dialog("修改密码", h("div", {}, field("当前密码", a), field("新密码", b)), [["取消"], ["修改密码", async () => { await api("POST", "/api/password", { old: a.value, new: b.value }); toast("密码已修改"); }, "pri"]]);
+}
+async function twofaOn() {
+  const d = await api("POST", "/api/2fa/setup");
+  const qr = h("div", { class: "qr" }), code = h("input", { inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code", placeholder: "6 位数字" });
+  dialog("开启两步验证", h("div", {}, tip("用验证器 App 扫描二维码，或手动输入密钥。"), h("div", { style: "text-align:center" }, qr),
+    h("div", { class: "code mono", style: "margin-top:12px" }, d.secret), field("App 显示的验证码", code)),
+  [["取消"], ["确认开启", async () => { await api("POST", "/api/2fa/enable", { code: code.value }); await saved("两步验证已开启"); }, "pri"]]);
+  new QRCode(qr, { text: d.uri, width: 180, height: 180 });
+}
+function twofaOff() {
+  const pw = h("input", { type: "password", autocomplete: "current-password" }), code = h("input", { inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code" });
+  dialog("关闭两步验证", h("div", {}, field("密码", pw), field("验证码", code)),
+    [["取消"], ["关闭两步验证", async () => { await api("POST", "/api/2fa/disable", { password: pw.value, code: code.value }); await saved("已关闭两步验证"); }, "danger"]]);
 }
 
 function setNotify() {
-  setHead(S.tg.configured && S.tg.chat ? "Telegram 已连接" : "未设置告警通道");
-  const tgToken = h("input", { type: "password", autocomplete: "off", placeholder: S.tg.configured ? "已设置，留空不修改" : "" });
-  const tgChat = h("input", { value: S.tg.chat, placeholder: "点“获取”自动填写" });
-  const ALERTS = [["节点离线 / 重新上线", "心跳中断 3 分钟以上"], ["Xray 异常 / 恢复", ""], ["IP 受限 / 恢复", "订阅自动切换线路"], ["直连持续 24 小时不稳定", ""], ["CDN 线路不可用 / 恢复", "经 Cloudflare 实测"], ["IP 变更", "订阅自动更新"],
-    ["出口代理不可达 / 恢复", ""], ["Reality 目标站更换", ""], ["用户流量用尽 / 到期", "已自动暂停"], ["面板登录与安全设置变更", ""]];
-  return h("div", { class: "sgrid" },
-    scard("Telegram", S.tg.configured && S.tg.chat ? pill("ok", "已连接") : S.tg.configured ? pill("warn", "缺少 Chat ID") : pill("idle", "未设置"),
-      h("div", { class: "mute sm" }, "通过 @BotFather 创建机器人；保存令牌后向机器人发送任意消息，再点“获取”。"),
-      field("Bot Token", tgToken),
-      h("div", { class: "field" }, h("span", {}, "Chat ID"), h("div", { class: "row", style: "flex-wrap:nowrap" }, tgChat,
-        btn("获取", act(async () => { const d = await api("POST", "/api/settings/telegram/detect"); await refresh(); toast("Chat ID：" + d.chat); })))),
-      h("div", { class: "acts" },
-        btn("保存", act(async () => { await api("POST", "/api/settings/telegram", { token: tgToken.value, chat: tgChat.value }); await refresh(); toast("已保存"); }), "pri"),
-        S.tg.configured && S.tg.chat && btn("发送测试消息", act(async () => { await api("POST", "/api/settings/telegram/test"); toast("已发送"); })),
-        h("span", { class: "sp" }),
-        S.tg.configured && btn("清除", () => confirmDlg("清除 Telegram 设置", "之后不再发送告警。", "清除", async () => { await api("POST", "/api/settings/telegram", { clear: true }); await refresh(); }), "ghost danger"))),
-    scard("告警事件", h("span", { class: "mute sm" }, S.tg.configured && S.tg.chat ? "全部推送" : "连接后推送"),
-      ALERTS.map(([k, v]) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k" }, k), h("span", { class: "v sm" }, v)))));
+  const T = S.tg, on = T.configured && T.chat;
+  const EV = [["节点", "离线与恢复、Xray 异常、IP 受限、IP 变更、目标站更换"], ["线路", "直连持续 24 小时不稳定、CDN 不可用、加速线路或出口代理不可达"],
+    ["用户", "流量将尽或用完、即将到期或已到期、在线 IP 超过设定"], ["面板", "登录、安全设置变更、新版本"]];
+  return [
+    scards(null, srow("Telegram", on ? pill("ok", "已连接") : T.configured ? pill("warn", "缺少 Chat ID") : pill("idle", "未连接"), on ? `Chat ID ${T.chat}` : "连接后，异常和恢复会推送到 Telegram",
+      on && btn("发送测试", act(async () => { await api("POST", "/api/settings/telegram/test"); toast("已发送"); })),
+      btn(on ? "管理" : "连接", tgDialog, on ? "" : "pri"))),
+    scards("推送内容", h("div", { class: "evs" }, EV.flatMap(([k, v]) => [h("span", {}, k), h("span", {}, v)])))];
+}
+function tgDialog() {
+  const T = S.tg, tok = h("input", { type: "password", autocomplete: "off", placeholder: T.configured ? "已设置，留空不修改" : "" }), chat = h("input", { value: T.chat || "" });
+  dialog(T.configured ? "管理 Telegram" : "连接 Telegram", h("div", {},
+    tip("在 Telegram 找 @BotFather 创建机器人，填入令牌；再给机器人发一句话，点「获取」。"),
+    field("Bot Token", tok),
+    h("div", { class: "field" }, h("span", {}, "Chat ID"), h("div", { class: "row", style: "flex-wrap:nowrap" }, chat,
+      btn("获取", act(async () => {
+        if (tok.value.trim()) await api("POST", "/api/settings/telegram", { token: tok.value });
+        const d = await api("POST", "/api/settings/telegram/detect"); chat.value = d.chat; await refresh(); toast("已获取 Chat ID"); }))))),
+  [["取消"], ["保存", async () => { await api("POST", "/api/settings/telegram", { token: tok.value, chat: chat.value }); await saved("已保存"); }, "pri"]],
+  T.configured ? [askClear("断开", "断开 Telegram", "之后不再推送告警。", async () => { await api("POST", "/api/settings/telegram", { clear: true }); await saved("已断开"); })] : []);
 }
 
 // 版本比较、节点 agent 状态
@@ -1766,38 +1791,23 @@ const noteList = (notes) => h("ul", { class: "notes" }, notes.map((n) => h("li",
 function setUpdate() {
   const V = S.ver, nodes = S.servers.filter((x) => x.status !== "new");
   const newer = !!V.latest && verLt(V.panel, V.latest), oldA = nodes.filter(agentOld), oldX = nodes.filter(xrayOld);
-  setHead(newer ? `面板可更新到 v${V.latest}` : oldA.length || oldX.length ? "有节点组件可升级" : "全部为最新版本");
   const cur = (V.changelog || []).find((x) => x.v === V.panel);
-  const repo = h("input", { value: V.ghRepo, placeholder: "用户名/仓库名" });
-  const tok = h("input", { type: "password", autocomplete: "off", placeholder: V.ghToken ? "已设置，留空不修改" : "github_pat_…" });
   const ready = V.ghRepo && V.ghToken;
   const check = act(async () => { const d = await api("POST", "/api/update/check"); await refresh(); render(true); toast(d.latest ? `最新版本 v${d.latest}` : "已检查"); });
-  // 面板：版本、更新内容、更新方式
-  const panel = h("div", { class: "card" },
-    h("div", { class: "card-h" }, h("h3", {}, "面板"), newer ? pill("warn", `可更新到 v${V.latest}`) : V.upstream ? pill("ok", "最新") : pill("idle", "手动部署"), h("span", { class: "sp" }),
-      !V.upstream ? h("span", { class: "mute sm" }, "更新方式：拉取新代码后运行 wrangler deploy") : null,
-      V.upstream ? btn("检查更新", check, "sm", "refresh") : null),
-    h("div", { class: "card-b " + (V.upstream ? "upd" : "") },
-      h("div", {},
-        h("div", { class: "list" }, kv("当前版本", h("span", { class: "mono" }, `v${V.panel}`)), kv("最新版本", newer ? h("span", { class: "mono c-warn" }, `v${V.latest}`) : V.upstream && !V.checkedAt ? "—" : "已是最新"),
-          kv("检查时间", V.checkedAt ? ago(V.checkedAt) : "—")),
-        newer ? h("div", { class: "rel" }, (V.pending || []).map((x) => h("div", { class: "rel-i" }, h("div", { class: "rel-h" }, h("b", {}, `v${x.v}`), h("span", { class: "mute sm" }, x.date)), noteList(x.notes))))
-        : cur ? h("div", { class: "rel" }, h("div", { class: "rel-i" }, h("div", { class: "rel-h" }, h("b", {}, `v${cur.v} 更新内容`), h("span", { class: "mute sm" }, cur.date)), noteList(cur.notes))) : null),
-      V.upstream ? h("div", { class: "upd-cfg" },
-        h("div", { class: "lbl" }, ic("refresh"), "更新方式"),
-        h("div", { class: "mute sm" }, "每小时自动检查一次；有新版本会出现在概览「需要处理」并推送 Telegram。点「立即更新」把新版本提交到你部署时创建的 GitHub 仓库，Cloudflare 约 2 分钟内自动重新部署。"),
-        field("GitHub 仓库", repo), field("GitHub 令牌", tok, "Fine-grained 令牌，只授权该仓库的 Contents 读写"),
-        h("div", { class: "acts" }, btn("保存", act(async () => { await api("POST", "/api/update/config", { repo: repo.value, token: tok.value }); await refresh(); toast("已连接仓库"); })),
-          h("span", { class: "sp" }),
-          ready && newer && btn(`立即更新到 v${V.latest}`, () => confirmDlg("更新面板", `把 v${V.latest} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
-            const d = await api("POST", "/api/update/run"); toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); }), "pri")))
-      : null));
+  const run = () => confirmDlg("更新面板", `把 v${V.latest} 提交到 ${V.ghRepo}，Cloudflare 自动部署约需 1～2 分钟，期间面板可能短暂打不开。`, "更新", async () => {
+    const d = await api("POST", "/api/update/run"); toast(d.changed ? "已提交，约 1～2 分钟后刷新页面" : "已经是最新"); await refresh(); });
+  const rel = (x, t) => h("div", { class: "rel-i" }, h("div", { class: "rel-h" }, h("b", {}, t), h("span", { class: "mute sm" }, x.date)), noteList(x.notes));
+  const panel = scards(null,
+    srow(["面板 ", h("span", { class: "mono" }, `v${V.panel}`)], newer ? pill("warn", `可更新到 v${V.latest}`) : V.upstream ? pill("ok", "最新") : pill("idle", "手动部署"),
+      V.upstream ? (V.checkedAt ? `${ago(V.checkedAt)}检查` : "还没检查过") : "拉取新代码后运行 wrangler deploy 更新",
+      V.upstream && btn("检查更新", check), newer && btn("立即更新", ready ? run : ghDialog, "pri")),
+    newer ? h("div", { class: "rel" }, (V.pending || []).map((x) => rel(x, `v${x.v}`))) : cur ? h("div", { class: "rel" }, rel(cur, "本版更新")) : null,
+    V.upstream && srow("GitHub 仓库", ready ? pill("ok", "已连接") : pill("idle", "未连接"), ready ? V.ghRepo : "连接后可以在这里一键更新", btn(ready ? "管理" : "连接", ghDialog)));
   // 节点组件：Agent 随面板自动升级；Xray 内核手动升级
   const auto = sw(V.agentAuto, async () => { await api("POST", "/api/agent-auto", { on: !V.agentAuto }); await refresh(); render(true); toast(!V.agentAuto ? "已开启 Agent 自动升级" : "已关闭 Agent 自动升级"); });
   const comp = h("div", { class: "card" },
-    h("div", { class: "card-h" }, h("h3", {}, "节点组件"), h("span", { class: "mute sm" }, `Agent 最新 ${V.agent} · Xray 内核最新 ${V.xray || "—"}`), h("span", { class: "sp" }),
-      h("label", { class: "row", style: "gap:8px;font-size:13px;cursor:pointer" }, "Agent 自动升级", auto)),
-    h("div", { class: "card-b mute sm", style: "padding-bottom:12px" }, "Agent 随面板更新自动升级；Xray 内核在节点详情顶部切换。"),
+    h("div", { class: "card-h" }, h("h3", {}, "节点组件")),
+    srow("Agent 自动升级", null, "面板更新后，各节点自动跟着升级", auto),
     nodes.length ? h("div", { class: "tw" }, h("table", { class: "ut" },
       h("thead", {}, h("tr", {}, h("th", {}, "节点"), h("th", {}, "Agent"), h("th", {}, "Xray 内核"), h("th", {}))),
       h("tbody", {}, nodes.map((x) => h("tr", {},
@@ -1808,14 +1818,17 @@ function setUpdate() {
           xrayOld(x) ? h("span", { class: "tag org" }, `可升级到 ${V.xray}`) : h("span", { class: "tag" }, "最新")) : "—"),
         h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:6px;justify-content:flex-end" },
           agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm")))))))) : h("div", { class: "empty" }, "还没有节点"));
-  return h("div", { class: "stack" }, panel, comp);
+  return [panel, comp];
+}
+function ghDialog() {
+  const V = S.ver, repo = h("input", { value: V.ghRepo, placeholder: "用户名/仓库名" }), tok = h("input", { type: "password", autocomplete: "off", placeholder: V.ghToken ? "已设置，留空不修改" : "github_pat_…" });
+  dialog(V.ghToken ? "管理 GitHub 仓库" : "连接 GitHub 仓库", h("div", {}, tip("填部署面板时创建的仓库。更新会提交到这个仓库，由 Cloudflare 自动部署。"),
+    field("仓库", repo), field("令牌", tok, "Fine-grained 令牌，只授权该仓库的 Contents 读写")),
+  [["取消"], ["保存", async () => { await api("POST", "/api/update/config", { repo: repo.value, token: tok.value }); await saved("已连接仓库"); }, "pri"]]);
 }
 
 function setBackup() {
-  setHead("自动备份、导出和恢复面板配置");
   const file = h("input", { type: "file", accept: ".json,application/json", style: "display:none" });
-  const fname = h("span", { class: "mute sm" }, "未选择文件");
-  file.addEventListener("change", () => { fname.textContent = file.files[0]?.name || "未选择文件"; });
   const save = async (url) => {
     const r = await fetch(url, { headers: { "x-np": "1" } });
     if (!r.ok) throw new Error("导出失败");
@@ -1828,14 +1841,16 @@ function setBackup() {
   const SAFE = "覆盖当前的全部节点、用户、加速线路、出口代理和设置，登录密码不变。之后新增的节点和用户会消失。恢复前会自动存一份当前数据。";
   const restore = act(async () => {
     const f = file.files[0];
-    if (!f) throw new Error("先选择备份文件");
+    file.value = "";
+    if (!f) return;
     let data;
     try { data = JSON.parse(await f.text()); } catch (e) { throw new Error("文件不是有效的 JSON"); }
     const enc = data.app === "nodepilot-encrypted", pw = h("input", { type: "password", autocomplete: "off" });
-    dialog("导入备份", h("div", {}, h("p", { style: "margin:14px 0" }, `用「${f.name}」${SAFE}`), enc && field("备份密码", pw)), [["取消"], ["导入", async () => {
+    dialog("导入备份", h("div", {}, h("p", { style: "margin:14px 0" }, `用「${f.name}」${SAFE}`), tip("面板换了域名的话，恢复后还要在各节点运行一次 Agent 升级命令。"), enc && field("备份密码", pw)), [["取消"], ["导入", async () => {
       await done(await api("POST", "/api/restore", enc ? { file: data, password: pw.value } : data));
     }, "danger"]]);
   });
+  file.addEventListener("change", restore);
 
   // 自动备份列表
   const box = h("div", {}, h("div", { class: "empty" }, "加载中"));
@@ -1859,113 +1874,72 @@ function setBackup() {
   // Telegram 加密备份
   const B = S.backup, tgOk = S.tg.configured && S.tg.chat;
   const p1 = h("input", { type: "password", autocomplete: "new-password", placeholder: "至少 12 位" }), p2 = h("input", { type: "password", autocomplete: "new-password" });
-  const setPw = () => dialog(B.on ? "更换备份密码" : "设置备份密码", h("div", {},
+  const setPw = (left) => dialog(B.on ? "更换备份密码" : "设置备份密码", h("div", {},
     h("p", { class: "mute sm", style: "margin:14px 0" }, B.on ? "只对之后发送的文件生效，以前的文件仍用旧密码。" : "忘记密码后，加密备份无法打开。请另外保存好。"),
     field("备份密码", p1), field("再输一次", p2)), [["取消"], ["保存并发送", async () => {
       if (p1.value !== p2.value) throw new Error("两次输入不一致");
       try { await api("POST", "/api/settings/backup", { password: p1.value }); toast("已发送到 Telegram"); } finally { await refresh(); render(true); }
-    }, "pri"]]);
+    }, "pri"]], left ? [left] : []);
   const send = act(async () => { try { await api("POST", "/api/settings/backup", {}); toast("已发送到 Telegram"); } finally { await refresh(); render(true); } });
 
-  return h("div", { class: "stack" },
-    card("自动备份", h("span", { class: "mute sm" }, "每天一份，保留 30 天"), box),
-    h("div", { class: "sgrid" },
-      scard("Telegram 加密备份", !B.on ? pill("idle", "未启用") : B.err ? pill("bad", "发送失败") : pill("ok", "每周一份"),
-        h("div", { class: "mute sm" }, "Cloudflare 账号或数据库丢失时，用它恢复。"),
-        B.on && kv("上次发送", B.sent ? fmtTime(B.sent) : "—"), B.on && B.err && h("div", { class: "notice warn", style: "margin-top:10px" }, ic("alert"), h("span", { class: "sp" }, B.err)),
-        h("div", { class: "acts" }, !tgOk ? h("a", { class: "btn", href: href("settings", "notify") }, "先连接 Telegram") : !B.on ? btn("设置备份密码", setPw, "pri")
-          : [btn("立即发送", send), btn("更换密码", setPw), btn("停用", () => confirmDlg("停用 Telegram 加密备份", "已发送的文件不受影响。", "停用", async () => { await api("POST", "/api/settings/backup", { clear: true }); await refresh(); render(true); }), "ghost danger")])),
-      scard("手动导出", null,
-        h("div", { class: "mute sm" }, "文件未加密，包含各类令牌和密钥，请妥善保管。"),
-        h("div", { class: "acts" }, btn("导出备份", act(() => save("/api/backup")), "pri"))),
-      scard("从文件导入", null,
-        h("div", { class: "mute sm" }, "支持加密和未加密的备份文件。面板域名变更时，需在各节点运行一次 Agent 升级命令。"),
-        h("div", { class: "field" }, h("span", {}, "备份文件"),
-          h("div", { class: "row", style: "flex-wrap:nowrap" }, btn("选择文件", () => file.click(), "sm"), fname, file)),
-        h("div", { class: "acts" }, btn("导入", restore, "danger")))));
+  const stop = askClear("停用", "停用加密备份", "已发送的文件不受影响。", async () => { await api("POST", "/api/settings/backup", { clear: true }); await saved("已停用"); });
+  return [
+    scards(null,
+      srow("Telegram 加密备份", !B.on ? pill("idle", "未启用") : B.err ? pill("bad", "发送失败") : pill("ok", "每周一份"),
+        B.on ? B.err || (B.sent ? `上次发送 ${fmtTime(B.sent)}` : "还没发送过") : "Cloudflare 账号丢失时，用它恢复",
+        !tgOk ? h("a", { class: "btn", href: href("settings", "notify") }, "先连接 Telegram") : B.on ? [btn("立即发送", send), btn("管理", () => setPw(stop))] : btn("启用", () => setPw())),
+      srow("导出备份", null, "文件未加密，包含令牌和密钥，请妥善保管", btn("导出", act(() => save("/api/backup")))),
+      srow("从文件恢复", null, "覆盖当前的全部数据，恢复前会自动存一份", btn("选择文件", () => file.click()), file)),
+    card("自动备份", h("span", { class: "mute sm" }, "每天一份，保留 30 天"), box)];
 }
 
 function setIntegrations() {
-  setHead([S.cfToken ? "Cloudflare 已连接" : "Cloudflare 未设置", S.gpToken ? "Globalping 已设置令牌" : "Globalping 使用免费额度"].join(" · "));
-  const cfToken = h("input", { type: "password", autocomplete: "off", placeholder: S.cfToken ? "已设置，输入新令牌可替换" : "" });
   const hosts = S.servers.filter((x) => x.cf_host);
-  return h("div", { class: "sgrid" },
-    scard("Cloudflare API", S.cfToken ? pill("ok", "已连接") : pill("idle", "未设置"),
-      h("div", { class: "mute sm" }, "在 Cloudflare 控制台 → 我的个人资料 → API 令牌，用“编辑区域 DNS”模板创建。"),
-      field("API Token", cfToken),
-      h("div", { class: "acts" },
-        btn("验证并保存", act(async () => { await api("POST", "/api/settings/cloudflare", { token: cfToken.value }); await refresh(); toast("令牌有效，已保存"); }), "pri"),
-        h("span", { class: "sp" }),
-        S.cfToken && btn("清除", () => confirmDlg("清除 Cloudflare 令牌", "之后更换 IP 需要手动修改 DNS 解析。", "清除", async () => { await api("POST", "/api/settings/cloudflare", { clear: true }); await refresh(); }), "ghost danger"))),
-    gpCard(),
-    statusCard(),
-    scard("CDN 域名解析", S.cfToken ? pill("ok", "自动更新") : pill("idle", "手动维护"),
-      hosts.length ? hosts.map((x) => h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k mono" }, lnk(href("nodes", x.id), x.cf_host)), h("span", { class: "v mono" }, "→ " + (x.public_ip || "—"))))
-        : h("div", { class: "mute" }, "还没有节点设置 CDN 域名")));
-}
-
-function statusCard() {
-  const make = async () => {
-    const { key } = await api("POST", "/api/settings/status-key", {});
-    await refresh();
-    const inp = h("input", { class: "mono", readonly: true, value: key });
-    dialog("只读状态密钥", h("div", {}, h("div", { class: "mute sm" }, "密钥只显示这一次。"), field("密钥", inp)), [["复制", async () => { await copy(key); return false; }, "pri"]]);
-    return false;   // 从确认框进来时，不关掉刚打开的弹窗
-  };
-  return scard("只读状态接口", S.statusKey ? pill("ok", "已启用") : pill("idle", "未启用"),
-    h("div", { class: "mute sm" }, "供其他面板读取节点在线状态和资源占用，不含 IP、用户、线路和订阅。"),
-    field("地址", h("input", { class: "mono", readonly: true, value: location.origin + "/api/status" })),
-    h("div", { class: "acts" },
-      S.statusKey ? btn("重新生成密钥", () => confirmDlg("重新生成密钥", "旧密钥将立即失效。", "重新生成", make)) : btn("生成密钥", act(make)),
-      h("span", { class: "sp" }),
-      S.statusKey && btn("停用", () => confirmDlg("停用只读状态接口", "使用该密钥的面板将无法读取节点状态。", "停用", async () => { await api("POST", "/api/settings/status-key", { clear: true }); await refresh(); }), "ghost danger")));
-}
-
-function gpCard() {
-  const inp = h("input", { type: "password", autocomplete: "off", placeholder: S.gpToken ? "已设置，输入新令牌可替换" : "" });
   const bad = S.servers.some((x) => x.gp_info?.bad), low = S.servers.filter((x) => gpLow(x, 864e5));
-  return scard("Globalping", S.gpToken ? (bad ? pill("bad", "令牌无效") : pill("ok", "已设置")) : pill("idle", "未设置"),
-    h("div", { class: "mute sm" }, "封锁检测和 Cloudflare 优选使用的探测服务；共享 IP 的节点额度不足时，在 dash.globalping.io 创建令牌。"),
-    !!low.length && h("div", { class: "li", style: "padding:6px 0" }, h("span", { class: "k" }, "近 24 小时额度不足"), h("span", { class: "v c-warn" }, low.map((x) => x.name).join("、"))),
-    field("令牌", inp),
-    h("div", { class: "acts" },
-      btn("验证并保存", act(async () => { await api("POST", "/api/settings/globalping", { token: inp.value }); await refresh(); toast("令牌有效，已保存"); }), ""),
-      h("span", { class: "sp" }),
-      S.gpToken && btn("清除", () => confirmDlg("清除 Globalping 令牌", "之后仅使用各节点自身 IP 的免费额度。", "清除", async () => { await api("POST", "/api/settings/globalping", { clear: true }); await refresh(); }), "ghost danger")));
+  const url = location.origin + "/api/status";
+  return [
+    scards(null,
+      srow("Cloudflare", S.cfToken ? pill("ok", "已连接") : pill("idle", "未连接"), "节点换 IP 后，自动更新 CDN 域名解析", btn(S.cfToken ? "管理" : "连接", cfDialog)),
+      srow("Globalping", S.gpToken ? (bad ? pill("bad", "令牌无效") : pill("ok", "已连接")) : low.length ? pill("warn", "额度不足") : pill("idle", "免费额度"),
+        low.length ? `近 24 小时额度不足：${low.map((x) => x.name).join("、")}` : "检测节点 IP 是否被封、挑选优选 IP", btn(S.gpToken ? "管理" : "连接", gpDialog)),
+      srow("状态接口", S.statusKey ? pill("ok", "已启用") : pill("idle", "未启用"), S.statusKey ? h("span", { class: "mono" }, url) : "供其他面板读取节点状态，不含 IP 和用户信息",
+        S.statusKey ? [btn("复制地址", () => copy(url)), btn("管理", statusDialog)] : btn("启用", act(statusKeyNew)))),
+    hosts.length ? scards("CDN 域名", hosts.map((x) => srow(h("a", { class: "lk mono", href: href("nodes", x.id) }, x.cf_host), null, null, h("span", { class: "mono mute" }, x.public_ip || "—")))) : null];
+}
+function cfDialog() {
+  const tok = h("input", { type: "password", autocomplete: "off", placeholder: S.cfToken ? "输入新令牌可替换" : "" });
+  dialog(S.cfToken ? "管理 Cloudflare" : "连接 Cloudflare", h("div", {}, tip("Cloudflare 控制台 → 我的个人资料 → API 令牌，用「编辑区域 DNS」模板创建。"), field("API 令牌", tok)),
+    [["取消"], ["验证并保存", async () => { await api("POST", "/api/settings/cloudflare", { token: tok.value }); await saved("令牌有效，已保存"); }, "pri"]],
+    S.cfToken ? [askClear("断开", "断开 Cloudflare", "之后更换 IP 需要手动修改 DNS 解析。", async () => { await api("POST", "/api/settings/cloudflare", { clear: true }); await saved("已断开"); })] : []);
+}
+function gpDialog() {
+  const tok = h("input", { type: "password", autocomplete: "off", placeholder: S.gpToken ? "输入新令牌可替换" : "" });
+  dialog(S.gpToken ? "管理 Globalping" : "连接 Globalping", h("div", {}, tip("一般不用设置。节点提示额度不足时，在 dash.globalping.io 创建令牌。"), field("令牌", tok)),
+    [["取消"], ["验证并保存", async () => { await api("POST", "/api/settings/globalping", { token: tok.value }); await saved("令牌有效，已保存"); }, "pri"]],
+    S.gpToken ? [askClear("断开", "断开 Globalping", "之后仅使用各节点自身 IP 的免费额度。", async () => { await api("POST", "/api/settings/globalping", { clear: true }); await saved("已断开"); })] : []);
+}
+async function statusKeyNew() {
+  const { key } = await api("POST", "/api/settings/status-key", {});
+  await refresh();
+  dialog("状态接口密钥", h("div", {}, tip("密钥只显示这一次。"), field("密钥", h("input", { class: "mono", readonly: true, value: key }))), [["关闭"], ["复制", async () => { await copy(key); return false; }, "pri"]]);
+  return false;   // 从确认框进来时，不关掉刚打开的弹窗
+}
+function statusDialog() {
+  dialog("管理状态接口", h("div", {}, field("地址", h("input", { class: "mono", readonly: true, value: location.origin + "/api/status" }))),
+    [["关闭"], ["重新生成密钥", () => { confirmDlg("重新生成密钥", "旧密钥将立即失效。", "重新生成", statusKeyNew); return false; }]],
+    [askClear("停用", "停用状态接口", "使用该密钥的面板将无法读取节点状态。", async () => { await api("POST", "/api/settings/status-key", { clear: true }); await saved("已停用"); })]);
 }
 
 function setAppearance() {
-  setHead("当前：" + THEMES[theme()][0]);
   const cur = theme();
   const tile = (k, [t, i], bg, fg, line) => h("button", { class: "theme-tile" + (k === cur ? " on" : ""), onclick: () => { applyTheme(k); render(true); } },
     h("div", { class: "theme-pv", style: k === "system" ? "background:linear-gradient(90deg,#f7f8fa 50%,#0a0b0d 50%)" : `background:${bg}` },
       h("div", { style: `width:42%;height:10px;border-radius:3px;background:${k === "system" ? "#9aa1ad" : fg}` }),
       h("div", { style: `width:70%;height:8px;border-radius:3px;margin-top:8px;background:${k === "system" ? "#9aa1ad" : line}` })),
-    h("div", { class: "row", style: "margin-top:10px" }, ic(i), t, k === cur ? h("span", { class: "sp" }) : null, k === cur ? pill("ok", "使用中") : null));
+    h("div", { class: "row", style: "margin-top:10px" }, ic(i), t));
   return h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, "主题")),
     h("div", { class: "card-b theme-grid" },
       tile("system", THEMES.system), tile("light", THEMES.light, "#f7f8fa", "#111318", "#d9dce3"), tile("dark", THEMES.dark, "#0a0b0d", "#e7e9ee", "#2a2e36")));
-}
-
-function renderTwofa(box) {
-  if (!S.twofa) {
-    box.replaceChildren(h("div", { class: "mute sm" }, "登录时额外输入验证器 App 生成的动态码。"),
-      h("div", { class: "acts" }, btn("开启", act(async () => {
-        const d = await api("POST", "/api/2fa/setup");
-        const qr = h("div", { class: "qr" }), code = h("input", { inputmode: "numeric", maxlength: 6, placeholder: "6 位数字" });
-        box.replaceChildren(
-          h("div", { class: "mute sm" }, "1. 用验证器 App 扫描二维码或输入密钥"), qr,
-          h("div", { class: "code mono", style: "margin-top:10px" }, d.secret),
-          field("2. 输入 App 显示的验证码", code),
-          h("div", { style: "margin-top:12px" }, btn("确认开启", act(async () => { await api("POST", "/api/2fa/enable", { code: code.value }); await refresh(); render(true); toast("两步验证已开启"); }), "pri")));
-        new QRCode(qr, { text: d.uri, width: 180, height: 180 });
-      }))));
-  } else {
-    const pw = h("input", { type: "password", autocomplete: "current-password" }), code = h("input", { inputmode: "numeric", maxlength: 6 });
-    box.replaceChildren(h("div", { class: "mute sm" }, "关闭需要验证密码和当前验证码。"),
-      h("div", { class: "row", style: "align-items:flex-start" }, h("div", { class: "sp" }, field("密码", pw)), h("div", { class: "sp" }, field("验证码", code))),
-      h("div", { style: "margin-top:14px" }, btn("关闭两步验证", act(async () => { await api("POST", "/api/2fa/disable", { password: pw.value, code: code.value }); await refresh(); render(true); toast("已关闭两步验证"); }), "danger")));
-  }
 }
 
 async function refresh() { S = await api("GET", "/api/state"); render(); }
