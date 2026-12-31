@@ -18,7 +18,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.47.0";
+const PANEL_VERSION = "0.47.1";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const XRAY_GOOD = (AGENT.match(/^XRAY_GOOD = "([\d.]+)"/m) || [])[1] || "";   // 推荐内核，同样从 agent.py 里读
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
@@ -798,6 +798,8 @@ async function admin(req, env, url) {
     }
     if (a === "upgrade") {
       if (!s.agent_version || verLt(s.agent_version, AGENT_SELF_UPGRADE)) return bad(`这个节点的 Agent 太旧，需要在 VPS 上运行一次升级命令`);
+      if (!verLt(s.agent_version, AGENT_LATEST)) return bad("已经是最新版本");
+      if (now() - (s.upgrade_at || 0) < 120e3) return bad("正在升级，约半分钟完成");
       const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade");
       await env.DB.prepare("UPDATE servers SET actions=?, upgrade_at=? WHERE id=?").bind(JSON.stringify([...acts]), now(), id).run();
       await event(env, id, `Agent 升级：${s.agent_version} → ${AGENT_LATEST}`);

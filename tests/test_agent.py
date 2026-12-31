@@ -1,7 +1,7 @@
 """agent 单元测试：生成 Xray 配置、流量计数、CF 优选排序。不需要 root、Xray 或网络。
 运行：python3 -m unittest discover -s tests
 设置 XRAY_BIN=/path/to/xray 时，额外用真实 Xray 校验生成的配置（xray run -test）。"""
-import importlib.util, json, os, shutil, socket, subprocess, sys, tempfile, threading, unittest
+import importlib.util, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -217,7 +217,7 @@ class InstallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             part = "set -euo pipefail\nsystemctl() { echo \"$*\"; }\n" + part.replace("/etc/systemd/system", d) + "\necho done\n"
             def run():
-                out = subprocess.run(["bash", "-c", part], capture_output=True, text=True).stdout
+                out = agent.run(["bash", "-c", part]).stdout
                 self.assertIn("done", out); return "restart nodepilot-xray" in out
             self.assertTrue(run()); self.assertFalse(run(), "服务文件没变，不重启")
             with open(f"{d}/nodepilot-xray.service", "a") as f: f.write("# 旧版本\n")
@@ -233,7 +233,7 @@ class ProxyTest(unittest.TestCase):
 
     def real(self, reply, **k):
         """起一个假代理，用真实 curl 连，看报的原因对不对。reply：依次对每次收到的数据回什么，回完断开"""
-        srv = socket.create_server(("127.0.0.1", 0))
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(5)
         def run():
             c, _ = srv.accept()
             with c:
@@ -460,7 +460,7 @@ class XrayUpgradeTest(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def files(self):
-        return {f: open(f"{self.d}/{f}").read() for f in agent.XRAY_FILES}
+        return {f: pathlib.Path(self.d, f).read_text() for f in agent.XRAY_FILES}
 
     def run_upgrade(self, test_rc=0, running=True, kernel_ok=True):
         def fake_dl(tag, dest):

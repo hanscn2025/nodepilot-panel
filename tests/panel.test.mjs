@@ -368,6 +368,7 @@ test("agent 自动升级：≥0.14.0 的旧版本会收到升级指令，更旧�
   assert.equal((await state()).servers[0].alerts.upg, undefined, "升级成功后清掉计数");
   assert.ok((await hello(srvToken, { agent_version: "0.14.0", applied_version: s.version })).actions.includes("upgrade"), "刚升过级又出新版，也要马上升");
   await hello(srvToken, { applied_version: s.version });
+  assert.match((await api("POST", `/api/servers/${s.id}/action`, { action: "upgrade" })).data.error, /已经是最新/, "已是最新版不重复升级");
   const r = await api("POST", "/api/servers", { name: "老节点" });
   h = await hello(r.data.token, { agent_version: "0.13.0" });
   assert.ok(!h.actions.includes("upgrade"));

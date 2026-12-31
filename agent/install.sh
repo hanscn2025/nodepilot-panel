@@ -11,11 +11,13 @@ need=()
 for c in curl python3 openssl ss; do command -v $c >/dev/null || need+=("$c"); done
 if (( ${#need[@]} )); then
   echo "安装依赖：${need[*]}"
+  # 只装缺的：RHEL 9 系自带 curl-minimal，再装 curl 会冲突
   if command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y -qq curl python3 openssl iproute2 ca-certificates >/dev/null
-  elif command -v dnf >/dev/null; then dnf install -y -q curl python3 openssl iproute ca-certificates
-  elif command -v yum >/dev/null; then yum install -y -q curl python3 openssl iproute ca-certificates
+    apt-get update -qq || echo "软件源没有全部更新成功，继续尝试安装"      # 某个第三方源失效、系统已停止维护时也能装
+    apt-get install -y -qq ca-certificates "${need[@]/#ss/iproute2}" >/dev/null
+  elif command -v dnf >/dev/null; then dnf install -y -q ca-certificates "${need[@]/#ss/iproute}"
+  elif command -v yum >/dev/null; then yum install -y -q ca-certificates "${need[@]/#ss/iproute}"
   else echo "缺少 ${need[*]}，请先手动安装"; exit 1; fi
   for c in curl python3 openssl ss; do command -v $c >/dev/null || { echo "依赖安装失败：$c"; exit 1; }; done
 fi
@@ -85,6 +87,7 @@ Description=NodePilot agent
 After=network-online.target
 Wants=network-online.target
 [Service]
+Environment=LC_ALL=C.UTF-8
 ExecStart=/usr/bin/python3 -u /opt/nodepilot/agent.py
 Restart=always
 RestartSec=10

@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.30.0"
+VERSION = "0.30.1"
 XRAY_GOOD = "26.11.9"       # 推荐内核：完整测过的版本。首次安装和默认升级都用它；面板也从这里读，测过新版后只改这一处
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
@@ -93,8 +93,13 @@ def http(method, url, data=None, headers=None, timeout=30):
         return 0, str(e).encode()
 
 
+def run(cmd, **kw):
+    """运行命令并收集文字输出。不用 capture_output / text：RHEL 8 系自带的 Python 3.6 没有"""
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **kw)
+
+
 def sh(*cmd, check=False):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run(cmd)
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip() or r.stdout.strip()}")
     return r
@@ -227,7 +232,10 @@ def h2_latency(host):
     """TLS1.3 + ALPN h2 握手耗时（毫秒），不满足返回 None"""
     try:
         ctx = ssl.create_default_context()
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        if hasattr(ssl, "TLSVersion"):
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        else:                                   # Python 3.6
+            ctx.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1 | ssl.OP_NO_TLSv1_2
         ctx.set_alpn_protocols(["h2"])
         t0 = time.time()
         with socket.create_connection((host, 443), timeout=4) as s:
@@ -243,7 +251,7 @@ def probe_target(host):
     """用 xray tls ping 检查一个伪装站点，返回 {host, ok, ms, pq, why}"""
     res = {"host": host, "ok": False, "ms": None, "pq": False, "why": ""}
     try:
-        out = subprocess.run([XRAY, "tls", "ping", host], capture_output=True, text=True, timeout=20).stdout
+        out = run([XRAY, "tls", "ping", host], timeout=20).stdout
     except Exception:
         res["why"] = "检测超时"
         return res
@@ -300,8 +308,8 @@ def real_test(host, sni=None, xray=None):
     pc = subprocess.Popen([xray or XRAY, "run", "-c", fc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(1.5)
-        r = subprocess.run(["curl", "-s", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-x", f"socks5h://127.0.0.1:{cp}",
-                            "https://www.cloudflare.com/cdn-cgi/trace"], capture_output=True, text=True, timeout=15)
+        r = run(["curl", "-s", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-x", f"socks5h://127.0.0.1:{cp}",
+                            "https://www.cloudflare.com/cdn-cgi/trace"], timeout=15)
         return r.stdout.strip() == "200"
     except Exception:
         return False
@@ -724,7 +732,7 @@ def report_traffic(panel, token):
 def proxy_err(code, stderr, has_user):
     """curl 经代理失败的原因。97 是所有 SOCKS5 握手错误，要看文字才能分清"""
     t = stderr.lower()
-    if code == 97:
+    if code == 97 or code == 7 and ("socks5" in t or "authentication method" in t):      # curl 7.73 以前握手错误也报 7
         if "rejected" in t:
             return "用户名或密码错误"
         if "no authentication method" in t:
@@ -734,7 +742,7 @@ def proxy_err(code, stderr, has_user):
         return "代理拒绝了连接"
     if code in (56, 7) and "407" in t:
         return "用户名或密码错误"
-    if code == 56 and "connect tunnel failed" in t:
+    if code == 56 and ("connect tunnel failed" in t or "from proxy after connect" in t):     # 后一种是 curl 7.x 的说法
         return "代理拒绝了连接"
     return {5: "无法解析代理地址", 7: "无法连接代理", 28: "连接超时", 52: "代理没有响应，协议可能选错了",
             56: "代理断开了连接，协议可能选错了"}.get(code, f"检测失败（curl 退出码 {code}）")
@@ -747,8 +755,7 @@ def test_land(l):
     if l.get("user"):
         esc = lambda x: x.replace("\\", "\\\\").replace('"', '\\"')
         cfgtxt += f'proxy-user = "{esc(l["user"])}:{esc(l.get("pass", ""))}"\n'
-    r = subprocess.run(["curl", "-sS", "-m", "12", "-K", "-", "-w", "\n%{http_code} %{time_total}", "https://api.ipify.org"],
-                       input=cfgtxt, capture_output=True, text=True)
+    r = run(["curl", "-sS", "-m", "12", "-K", "-", "-w", "\n%{http_code} %{time_total}", "https://api.ipify.org"], input=cfgtxt)
     out = r.stdout.strip().splitlines()
     res = {"ok": False, "ip": "", "ms": 0, "err": "", "at": int(time.time() * 1000)}
     if r.returncode == 0 and len(out) >= 2 and out[-1].startswith("200 "):
@@ -1386,8 +1393,8 @@ def main():
                 "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
                 "want_config": not state.get("routes"), "error": err,
                 "gp": {"auth": GP_STAT["auth"], "bad": GP_STAT["bad"], "low_at": GP_STAT["low_at"]}, "lands": state.get("lands") or {}, "relays": state.get("relays") or {}, "cdn": state.get("cdn") or {},
-                "targets": {k: v for k, v in state.get("targets", {}).items() if k != "candidates"} |
-                           {"candidates": [{kk: c[kk] for kk in ("host", "ok", "ms", "why")} for c in state.get("targets", {}).get("candidates", [])][:25]},
+                "targets": dict(state.get("targets", {}),
+                                candidates=[{kk: c[kk] for kk in ("host", "ok", "ms", "why")} for c in state.get("targets", {}).get("candidates", [])][:25]),
             }
             st, b = http("POST", panel + "/api/agent/hello", hello, {"authorization": "Bearer " + token})
             if st == 401:

@@ -13,7 +13,7 @@
 
 ## 部署
 
-需要：一个 Cloudflare 账号、一个 GitHub 账号、至少一台 VPS（Debian / Ubuntu / CentOS / Rocky / Alma，x86_64 或 ARM64，root 权限）。
+需要：一个 Cloudflare 账号、一个 GitHub 账号、至少一台 VPS（Debian 11+ / Ubuntu 20.04+ / CentOS Stream 9 / Rocky 或 Alma 8+，x86_64 或 ARM64，root 权限）。
 
 ### 1. 部署面板
 
