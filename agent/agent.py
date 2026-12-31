@@ -7,9 +7,9 @@ agent 不执行面板发来的任意命令。
 配置：/etc/nodepilot/agent.json  {"panel": "https://np.example.com", "token": "..."}
 运行：systemd 服务 nodepilot-agent（install.sh 会装好）
 """
-import concurrent.futures, hashlib, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
+import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -664,6 +664,111 @@ def check_relays(state):
     log("中转检测：" + "，".join(f"#{k} {'通 ' + str(v['ms']) + 'ms' if v['ok'] else v['err']}" for k, v in res.items()))
 
 
+# ---------------- CDN 线路检测 ----------------
+# Cloudflare 全部 IPv4 网段（https://www.cloudflare.com/ips-v4），用来判断域名有没有开代理
+CF_ALL = [ipaddress.ip_network(x) for x in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")]
+# 浏览器 UA：和客户端一致；默认 UA 会被 Cloudflare 的浏览器完整性检查拦下，造成误报
+CDN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+
+
+def cdn_why(code, port):
+    """Cloudflare 返回的状态码 → 原因和处理办法"""
+    if code == 521:
+        return f"VPS 拒绝连接，请放行端口 {port}"
+    if code in (522, 523, 524):
+        return f"Cloudflare 连不上 VPS，请放行端口 {port}，并确认 A 记录是本机 IP"
+    if code in (400, 520, 525, 526):
+        return "SSL/TLS 模式不对，请在 Cloudflare 改为「完全」"
+    if code in (403, 429, 503):
+        return "被 Cloudflare 安全规则拦截，请为这个域名放行"
+    if code in (301, 302, 307, 308):
+        return "被 Cloudflare 重定向规则跳转，请排除这个域名"
+    if code == 404:
+        return "请求没有到达本节点，请确认 A 记录是本机 IP"
+    return f"Cloudflare 返回 {code}"
+
+
+def test_cdn_line(ip, host, kind, port, path):
+    """从 VPS 出发，经 Cloudflare 绕回本机的 Xray。路径是随机的，只有本机 Xray 会这样应答：
+    WebSocket 返回 101；XHTTP 带 X-Padding 头。能收到就说明 域名 → Cloudflare → 端口 → Xray 整条通"""
+    res = {"ok": False, "ms": 0, "err": ""}
+    if kind == "cfws":
+        req = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: {CDN_UA}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" \
+              f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n"
+    else:
+        req = f"GET {path.rstrip('/')}/?x_padding={'X' * 200} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: {CDN_UA}\r\nConnection: close\r\n\r\n"
+    t0 = time.time()
+    try:
+        with socket.create_connection((ip, int(port)), timeout=8) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as t:
+                t.settimeout(20)            # Cloudflare 连不上源站时约 19 秒才返回 522
+                t.sendall(req.encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                    d = t.recv(4096)
+                    if not d:
+                        break
+                    buf += d
+    except ssl.SSLError as e:
+        cert = isinstance(e, ssl.SSLCertVerificationError) or "HANDSHAKE_FAILURE" in str(e)
+        res["err"] = "Cloudflare 没有这个域名的证书，免费证书只支持一级子域名" if cert else "TLS 连接中断"
+        return res
+    except OSError:                          # 含超时
+        res["err"] = "连接超时或中断"
+        return res
+    head = buf.split(b"\r\n\r\n")[0].decode("latin-1").lower()
+    m = re.match(r"http/1\.[01] (\d{3})", head)
+    code = int(m.group(1)) if m else 0
+    if code == 101 if kind == "cfws" else "\nx-padding:" in head:
+        res.update(ok=True, ms=round((time.time() - t0) * 1000))
+    else:
+        res["err"] = cdn_why(code, port) if code else "Cloudflare 没有响应"
+    return res
+
+
+def test_cdn(host, routes):
+    res = {"host": host, "at": int(time.time() * 1000), "dns": "", "lines": {}, "err": ""}
+    try:
+        ip = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError:
+        res.update(dns="none", err="域名没有解析，请在 Cloudflare 添加 A 记录")
+        return res
+    if not any(ipaddress.ip_address(ip) in n for n in CF_ALL):
+        res.update(dns="direct", err="域名没有开启 Cloudflare 代理（橙色云）")
+        return res
+    res["dns"] = "proxied"
+
+    def one(r):
+        a = (ip, host, r["kind"], r["port"], r["params"]["path"])
+        x = test_cdn_line(*a)
+        if not x["ok"]:                      # 偶发失败先复测一次
+            time.sleep(3)
+            x = test_cdn_line(*a)
+        return x
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        res["lines"] = dict(zip([r["kind"] for r in routes], ex.map(one, routes)))
+    return res
+
+
+def cdn_key(cfg):
+    return cfg.get("cf_host"), [(r["kind"], r["port"]) for r in cfg.get("routes") or [] if r["kind"] in ("cf", "cfws")]
+
+
+def check_cdn(state):
+    host = state.get("cf_host")
+    routes = [r for r in state.get("routes") or [] if r["kind"] in ("cf", "cfws")]
+    if not host or not routes:
+        state["cdn"] = {}
+        return
+    if not xray_running():                   # 内核没运行时测了也没意义，那边有单独的告警
+        return
+    x = state["cdn"] = test_cdn(host, routes)
+    log("CDN 检测：" + (x["err"] or "，".join(f"{k} {'通 ' + str(v['ms']) + 'ms' if v['ok'] else v['err']}" for k, v in x["lines"].items())))
+
+
 # ---------------- Globalping 额度 ----------------
 def gp_hdr(tok=None):
     tok = GP_USE if tok is None else tok
@@ -1119,7 +1224,7 @@ def main():
                 "public_ip": ip, "applied_version": state.get("applied_version", 0), "busy_ports": busy_ports(),
                 "keys": {k: {kk: vv for kk, vv in v.items() if kk != "priv"} for k, v in state["keys"].items()},
                 "want_config": not state.get("routes"), "error": err,
-                "gp": {"auth": GP_STAT["auth"], "bad": GP_STAT["bad"], "low_at": GP_STAT["low_at"]}, "lands": state.get("lands") or {}, "relays": state.get("relays") or {},
+                "gp": {"auth": GP_STAT["auth"], "bad": GP_STAT["bad"], "low_at": GP_STAT["low_at"]}, "lands": state.get("lands") or {}, "relays": state.get("relays") or {}, "cdn": state.get("cdn") or {},
                 "targets": {k: v for k, v in state.get("targets", {}).items() if k != "candidates"} |
                            {"candidates": [{kk: c[kk] for kk in ("host", "ok", "ms", "why")} for c in state.get("targets", {}).get("candidates", [])][:25]},
             }
@@ -1138,8 +1243,8 @@ def main():
                 try:
                     old = state.get("last_cfg") or {}
                     if (resp["config"].get("lands") or []) != (old.get("lands") or []) or \
-                            (resp["config"].get("relay_checks") or []) != (old.get("relay_checks") or []):
-                        next_land = time.time() + 5          # 落地有变化：xray 重启后马上测一次
+                            (resp["config"].get("relay_checks") or []) != (old.get("relay_checks") or []) or cdn_key(resp["config"]) != cdn_key(old):
+                        next_land = time.time() + 5          # 落地、CDN 有变化：xray 重启后马上测一次
                     apply(resp["config"], state)
                     err = None
                     # 应用后立刻再报一次，把新生成的 Reality 公钥送回面板
@@ -1154,12 +1259,14 @@ def main():
                 next_check = 0
             if "optimize" in acts:
                 next_opt = 0
-            if "test_lands" in acts or "test_relays" in acts:
+            if "test_lands" in acts or "test_relays" in acts or "test_cdn" in acts:
                 next_land = 0
             if time.time() >= next_land and state.get("last_cfg"):
                 next_land = time.time() + LAND_EVERY
                 check_lands(state)
                 check_relays(state)
+                check_cdn(state)
+                WAKE.set()                                  # 马上再报一次，面板不用等下个心跳
             if "upgrade" in acts:
                 upgrade(panel)
             err = xray_control(acts, state, err)

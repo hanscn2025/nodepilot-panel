@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.37.0";
+const PANEL_VERSION = "0.38.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -245,7 +245,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "14";
+const SCHEMA_V = "15";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -260,6 +260,7 @@ const ADD_COLS = [
   ["servers", "xray_stopped INTEGER NOT NULL DEFAULT 0"],
   ["servers", "metrics TEXT NOT NULL DEFAULT '{}'"],
   ["users", "server_ids TEXT NOT NULL DEFAULT ''"],
+  ["servers", "cdn_info TEXT NOT NULL DEFAULT '{}'"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -424,6 +425,7 @@ async function state(env) {
     s.alerts = JSON.parse(s.alerts || "{}");
     s.target_info = JSON.parse(s.target_info || "{}");
     s.gp_info = JSON.parse(s.gp_info || "{}");
+    s.cdn_info = JSON.parse(s.cdn_info || "{}");
     s.metrics = JSON.parse(s.metrics || "{}");
     s.today = day.filter((d) => d.server_id === s.id).reduce((a, d) => a + d.up + d.down, 0);
   }
@@ -601,6 +603,8 @@ async function admin(req, env, url) {
         ? [...new Set((String(body.target_extra).toLowerCase().match(/[a-z0-9-]+(\.[a-z0-9-]+)+/g) || []))].slice(0, 20).join(" ")
         : s.target_extra;
       await env.DB.prepare("UPDATE servers SET name=?, cf_host=?, custom_ips=?, target_extra=? WHERE id=?").bind(name, cf, custom, extra, id).run();
+      // 换了 CDN 域名：旧检测结果作废，下发新域名让 agent 重新检测和优选
+      if (cf !== s.cf_host) await env.DB.prepare("UPDATE servers SET cdn_info='{}', version=version+1 WHERE id=?").bind(id).run();
       if (extra !== s.target_extra) await env.DB.prepare("UPDATE servers SET version=version+1, actions=? WHERE id=?")
         .bind(JSON.stringify([...new Set([...JSON.parse(s.actions), "scan_targets"])]), id).run();
       return json({ ok: true });
@@ -679,7 +683,7 @@ async function admin(req, env, url) {
       await event(env, id, `Xray 内核升级：${s.xray_version || "未知"} → ${to || "最新版"}`);
       return json({ ok: true });
     }
-    if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays") {
+    if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays" || a === "test_cdn") {
       const acts = new Set(JSON.parse(s.actions)); acts.add(a);
       await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
       return json({ ok: true });
@@ -1122,6 +1126,19 @@ async function ensureRoutes(env, s, busy) {
   }
 }
 
+// CDN 检测的错误（空 = 正常）；只有一种传输失败时注明是哪种
+function cdnErr(i) {
+  if (i.err) return i.err;
+  const all = Object.entries(i.lines || {}), bad = all.filter(([, x]) => !x.ok);
+  if (!bad.length) return "";
+  return bad[0][1].err + (bad.length < all.length ? `（仅 ${bad[0][0] === "cf" ? "XHTTP" : "WebSocket"}）` : "");
+}
+// CDN 已确认整条不通（连续 2 轮，且没有一种传输能用）
+function cdnDown(s) {
+  const i = JSON.parse(s.cdn_info || "{}");
+  return i.fails >= 2 && !Object.values(i.lines || {}).some((x) => x.ok);
+}
+
 async function agentHello(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const busy = new Set((Array.isArray(b.busy_ports) ? b.busy_ports : []).map(Number).filter(Number.isFinite));
@@ -1193,6 +1210,22 @@ async function agentHello(req, env, s) {
       await env.DB.prepare("UPDATE relays SET info=? WHERE id=?").bind(JSON.stringify(info), x.id).run();
       if (old.ok === true && !info.ok) await event(env, s.id, `加速线路「${x.name}」不可达：${info.err || "连接失败"}`, true);
       else if (old.ok === false && info.ok) await event(env, s.id, `加速线路「${x.name}」已恢复`, true);
+    }
+  }
+
+  // CDN 线路检测结果（agent 从 VPS 经 Cloudflare 绕回本机 Xray）：连续 2 轮失败才告警
+  if (b.cdn && typeof b.cdn === "object" && b.cdn.at) {
+    const cur = await env.DB.prepare("SELECT cf_host, cdn_info FROM servers WHERE id=?").bind(s.id).first();
+    const old = JSON.parse(cur.cdn_info || "{}"), y = b.cdn;
+    if (y.host === cur.cf_host && +y.at !== old.at) {
+      const lines = {};
+      for (const k of ["cf", "cfws"]) if (y.lines?.[k]) lines[k] = { ok: !!y.lines[k].ok, ms: Math.round(+y.lines[k].ms || 0), err: String(y.lines[k].err || "").slice(0, 120) };
+      const info = { host: y.host, at: +y.at || now(), dns: ["proxied", "direct", "none"].includes(y.dns) ? y.dns : "", err: String(y.err || "").slice(0, 120), lines };
+      const err = cdnErr(info);
+      info.fails = err ? (old.fails || 0) + 1 : 0;
+      await env.DB.prepare("UPDATE servers SET cdn_info=? WHERE id=?").bind(JSON.stringify(info), s.id).run();
+      if (info.fails === 2) await event(env, s.id, `CDN 线路不可用：${err}`, true);
+      else if (!err && old.fails >= 2) await event(env, s.id, "CDN 线路已恢复", true);
     }
   }
 
@@ -1300,7 +1333,7 @@ async function agentCheck(req, env, s) {
     const t = JSON.parse(s.alerts || "{}").unstable;
     if (prev !== "unstable" || !t) {
       await env.DB.prepare("UPDATE servers SET status='unstable', ok_streak=0, alerts=json_set(alerts,'$.unstable',json(?)) WHERE id=?").bind(JSON.stringify({ at: now() }), s.id).run();
-      await event(env, s.id, `直连不稳定（国内 ${rr.cn_tcp}/${rr.cn_tot} 能连上端口，${rr.cn_ok} 个完成握手）${s.cf_host ? "，订阅已把 CDN 线路排到前面，直连保留" : ""}`);
+      await event(env, s.id, `直连不稳定（国内 ${rr.cn_tcp}/${rr.cn_tot} 能连上端口，${rr.cn_ok} 个完成握手）${s.cf_host && !cdnDown(s) ? "，订阅已把 CDN 线路排到前面，直连保留" : ""}`);
     } else {
       const tell = !t.told && now() - t.at >= UNSTABLE_LONG;
       if (tell) t.told = 1;
@@ -1413,7 +1446,7 @@ async function nodeList(env, u) {
       const p = JSON.parse(hy.params);
       if (p.pin) direct.push({ t: "hy2", name: `${s.name}-Hy2`, server: s.public_ip, port: hy.port, uuid: u.uuid, sni: p.sni, pin: p.pin });
     }
-    const blocked = s.status === "ip_blocked", unstable = s.status === "unstable";
+    const blocked = s.status === "ip_blocked", unstable = s.status === "unstable" && !cdnDown(s);   // CDN 自己也不通时不把它排前面
     if (s.cf_host && (cf || ws)) {
       // 优先级：服务器手填的 > agent 用国内探针测出的
       let ips = s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean) : [];

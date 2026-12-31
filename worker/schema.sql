@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS servers (
   public_ip TEXT,
   cf_host TEXT,                       -- 走 Cloudflare 的域名（橙色云），例如 n1.example.com
   custom_ips TEXT NOT NULL DEFAULT '',-- 手动填的优选 IP，空格/换行分隔；有值时优先于自动优选
-  status TEXT NOT NULL DEFAULT 'new', -- new / ok / port_blocked / ip_blocked
+  status TEXT NOT NULL DEFAULT 'new', -- new / ok / port_blocked / unstable / ip_blocked
   ok_streak INTEGER NOT NULL DEFAULT 0,
   version INTEGER NOT NULL DEFAULT 1, -- 期望的配置版本
   applied_version INTEGER NOT NULL DEFAULT 0,
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS servers (
   gp_info TEXT NOT NULL DEFAULT '{}',      -- agent 上报的 Globalping 额度状态
   xray_stopped INTEGER NOT NULL DEFAULT 0, -- 管理员手动停止了 Xray（agent 不自动拉起）
   metrics TEXT NOT NULL DEFAULT '{}',      -- 服务器资源：静态信息 + 近 15 分钟样本（agent 随心跳上报）
+  cdn_info TEXT NOT NULL DEFAULT '{}',     -- agent 上报的 CDN 线路检测结果 {host, at, dns, lines, err, fails}
   created_at INTEGER NOT NULL
 );
 

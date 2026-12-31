@@ -186,6 +186,41 @@ test("握手失败：标为直连不稳定，订阅保留直连、CDN 排前面�
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
+test("CDN 实测：连续 2 轮失败才告警；CDN 全断时直连不稳定也不把它排前面；换域名后旧结果作废", async () => {
+  await api("PATCH", `/api/servers/${srvId}`, { cf_host: "n1.example.com" });
+  let at = Date.now();
+  const beat = (lines, extra = {}) => hello(srvToken, { cdn: { host: "n1.example.com", at: ++at, dns: "proxied", err: "", lines, ...extra } });
+  const good = { ok: true, ms: 120, err: "" }, badL = { ok: false, ms: 0, err: "VPS 拒绝连接，请放行端口 2053" };
+  const cnt = async (t) => (await state()).events.filter((e) => e.msg.includes(t)).length;
+  await beat({ cf: good, cfws: good });
+  assert.equal((await state()).servers[0].cdn_info.fails, 0);
+  await beat({ cf: badL, cfws: badL });
+  assert.equal(await cnt("CDN 线路不可用"), 0, "一次失败不告警");
+  at--; await beat({ cf: badL, cfws: badL });
+  assert.equal((await state()).servers[0].cdn_info.fails, 1, "同一次结果重复上报不重复计");
+  await beat({ cf: badL, cfws: badL }); await beat({ cf: badL, cfws: badL });
+  assert.equal(await cnt("CDN 线路不可用"), 1, "只告警一次");
+
+  const port = (await state()).servers[0].routes.find((x) => x.kind === "reality").port;
+  const check = (ok) => call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port, cn_ok: ok, cn_tcp: 10, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
+  await check(2); await check(2);
+  assert.equal((await state()).servers[0].status, "unstable");
+  assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连", "CDN 不通，直连仍在最前");
+  await beat({ cf: good, cfws: badL });
+  assert.match(names((await sub(user.sub_token, "v2ray")).data)[0], /Cloudflare/);
+  await beat({ cf: good, cfws: good });
+  assert.equal(await cnt("CDN 线路已恢复"), 1);
+  await check(9); await check(9);
+
+  const v = (await state()).servers[0].version;
+  await api("PATCH", `/api/servers/${srvId}`, { cf_host: "n9.example.com" });
+  await beat({ cf: good, cfws: good });
+  const s = (await state()).servers[0];
+  assert.deepEqual(s.cdn_info, {}, "旧域名的结果不收"); assert.equal(s.version, v + 1);
+  await api("PATCH", `/api/servers/${srvId}`, { cf_host: "n1.example.com" });
+});
+
 test("直连测试按运营商保存：电信 / 联通 / 移动分开，非法字段丢弃", async () => {
   const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
   const isp = { "电信": [4, 4], "联通": [2, 3], "移动": [3, 3], "黑客": [1, 1] };

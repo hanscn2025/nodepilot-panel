@@ -715,12 +715,17 @@ function chkText(s) {
   return [`可达率 ${r.pct}%`, r.pct >= 80 ? "ok" : r.pct >= 50 ? "warn" : "bad"];
 }
 const cfIps = (s) => s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean).map((ip) => ({ ip })) : s.cf_ips;
+// CDN 线路检测：没设域名或线路关闭时不算
+const cdnOn = (s) => !!s.cf_host && s.routes.some((r) => (r.kind === "cf" || r.kind === "cfws") && r.enabled);
+const cdnBad = (s) => cdnOn(s) && s.cdn_info.fails >= 2;
+const cdnDown = (s) => cdnBad(s) && !Object.values(s.cdn_info.lines || {}).some((x) => x.ok);
+const cdnErr = (s) => s.cdn_info.err || Object.entries(s.cdn_info.lines || {}).filter(([, x]) => !x.ok).map(([k, x]) => `${k === "cf" ? "XHTTP" : "WebSocket"}：${x.err}`)[0] || "";
 // 节点现在给用户走哪条线
 function curLine(s) {
   if (s.status === "new") return [h("span", { class: "mute" }, "待安装")];
   if (!online(s)) return [h("span", { class: "faint" }, "—")];
   if (s.status === "ip_blocked") return [h("span", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ic("shieldok"), "已自动切到 CDN")];
-  if (s.status === "unstable") return [s.cf_host ? "CDN 优先" : "直连"];
+  if (s.status === "unstable") return [s.cf_host && !cdnDown(s) ? "CDN 优先" : "直连"];
   if (s.status === "port_blocked") return [h("span", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ic("shieldok"), "端口受限，自动换端口")];
   return ["直连"];
 }
@@ -740,6 +745,7 @@ function attention() {
     if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
       act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，几秒内识别新 IP"); }), "shield");
     if (s.status === "unstable" && S.now - (s.alerts.unstable?.at || S.now) >= 86400e3) A("warn", `${s.name} 直连持续不稳定`, "已超过 24 小时，可能需要更换 IP 或线路。", "查看节点", node, "signal");
+    if (cdnBad(s) && s.xray_running) A(s.status === "ip_blocked" ? "bad" : "warn", `${s.name} 的 CDN 线路${cdnDown(s) ? "" : "部分"}不可用`, cdnErr(s), "查看", () => goHash(nodeHref(s.id, "lines")), "cloud");
     // 直连整体正常、但某家运营商握手全部失败：订阅仍保留直连（其他运营商要用），提醒这家的用户改用 CDN
     const dead = s.status === "ok" ? deadIsps(s) : [];
     if (dead.length) A("warn", `${s.name} 的直连在${dead.join("、")}网络不可用`, `${dead.join("、")}用户请改用 Cloudflare 优选节点，其他运营商不受影响。`, "查看节点", node, "signal");
@@ -960,7 +966,7 @@ function pageNode(s, tab) {
 function nodeBanners(s) {
   const out = [];
   if (s.status === "ip_blocked") out.push(h("div", { class: "notice warn" }, ic("shieldok"), h("span", { class: "sp" }, "IP 受限，订阅已自动切到 CDN 线路。更换 IP 后直连会自动恢复。"), btn("已更换 IP", nodeAct(s, "refresh_ip", "已通知，几秒内识别新 IP"), "sm")));
-  if (s.status === "unstable") out.push(h("div", { class: "notice warn" }, ic("signal"), h("span", { class: "sp" }, s.cf_host ? "直连不稳定，订阅里 CDN 线路已排到前面，直连保留。" : "直连不稳定。设置 CDN 域名后有备用线路。")));
+  if (s.status === "unstable") out.push(h("div", { class: "notice warn" }, ic("signal"), h("span", { class: "sp" }, !s.cf_host ? "直连不稳定。设置 CDN 域名后有备用线路。" : cdnDown(s) ? "直连不稳定，CDN 线路也不可用。" : "直连不稳定，订阅里 CDN 线路已排到前面，直连保留。")));
   if (s.status !== "new" && !online(s)) out.push(h("div", { class: "notice bad" }, ic("alert"), h("span", { class: "sp" }, `已离线 ${dur(S.now - s.last_seen)}，Agent 停止上报心跳。检查 VPS 是否开机、网络是否正常。`)));
   if (s.last_error) out.push(h("div", { class: "notice warn" }, ic("alert"), h("span", { class: "sp" }, s.last_error)));
   return out.length ? h("div", { class: "stack", style: "margin-bottom:16px" }, out) : null;
@@ -1054,10 +1060,25 @@ function landStatus(l, s) {
   return l.info.ok ? [`${l.info.ms} ms`, msCls(l.info.ms) === "c-bad" ? "warn" : "ok"] : [l.info.err || "不可用", "bad"];
 }
 
+// CDN 接入：只显示实测结果
+function cdnRows(s) {
+  const i = s.cdn_info, a = `A → ${s.public_ip || "—"}`;
+  if (!cdnOn(s)) return kv("检测", h("span", { class: "mute" }, "线路已关闭"));
+  if (verLt(s.agent_version || "0", "0.24.0")) return kv("检测", h("span", { class: "mute" }, "Agent 升级到 0.24.0 后显示"));
+  if (!i.at) return kv("检测", h("span", { class: "mute" }, "等待第一次检测"));
+  const DNS = { proxied: ["ok", "已代理"], direct: ["bad", "未开启代理"], none: ["bad", "没有解析"] }[i.dns] || ["idle", "未知"];
+  return [
+    kv("DNS", h("span", { class: "row", style: "gap:8px;justify-content:flex-end" }, i.dns !== "proxied" && h("span", { class: "mono mute sm" }, a), pill(...DNS))),
+    ...[["cf", "XHTTP"], ["cfws", "WebSocket"]].map(([k, t]) => { const x = i.lines?.[k], r = s.routes.find((y) => y.kind === k && y.enabled);
+      return r && kv(h("span", {}, t, " ", h("span", { class: "mono faint" }, r.port)), !x ? "—" : x.ok ? h("span", { class: "row", style: "gap:8px;justify-content:flex-end" }, h("span", { class: "mono mute sm" }, `${x.ms} ms`), pill("ok", "连通")) : pill("bad", "不通")); }),
+    cdnErr(s) && h("div", { class: "notice warn", style: "margin:8px 0" }, ic("alert"), h("span", { class: "sp" }, cdnErr(s))),
+    kv("上次检测", ago(i.at)),
+  ].filter(Boolean);
+}
 function nodeLines(s) {
   const ws = s.routes.find((r) => r.kind === "cfws");
   const lines = s.routes.filter((r) => PROTO[r.kind] && r.kind !== "cfws").sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
-  const re = lines.find((r) => r.kind === "reality"), cf = lines.find((r) => r.kind === "cf" && r.enabled), ips = cfIps(s);
+  const re = lines.find((r) => r.kind === "reality"), ips = cfIps(s);
   // CDN 线路的 XHTTP（v2rayN 等）和 WebSocket（Clash / sing-box）对用户是同一条线，一起开关
   const toggle = (r) => async () => { const on = !r.enabled;
     for (const x of r.kind === "cf" && ws ? [r, ws] : [r]) if (!!x.enabled !== on) await api("PATCH", `/api/routes/${x.id}`, { enabled: on });
@@ -1075,9 +1096,9 @@ function nodeLines(s) {
       card("Cloudflare 优选 IP", h("span", { class: "row", style: "gap:6px" }, h("span", { class: "mute sm" }, s.custom_ips ? "手动指定" : "自动"), btn("手动指定", () => editIps(s), "sm")),
         ips.length ? h("div", { class: "card-b list" }, ips.slice(0, 10).map((x, i) => kv(h("span", { class: "mono" }, h("span", { class: "faint", style: "margin-right:10px" }, `#${i + 1}`), x.ip), x.ms ? h("span", { class: "mono " + msCls(x.ms) }, `${x.ms} ms`) : "")))
         : h("div", { class: "empty" }, !s.cf_host ? "设置 CDN 域名后自动测速" : "测速中")),
-      card("CDN 接入", s.cf_host ? h("span", { class: "mono mute sm" }, s.cf_host) : null,
+      card("CDN 接入", s.cf_host ? h("span", { class: "row", style: "gap:8px" }, h("span", { class: "mono mute sm" }, s.cf_host), cdnOn(s) && !verLt(s.agent_version, "0.24.0") && btn("重新检测", nodeAct(s, "test_cdn", "约 1 分钟后出结果"), "sm")) : null,
         s.cf_host ? h("div", { class: "card-b list" },
-          kv("DNS", h("span", { class: "mono" }, `A → ${s.public_ip || "—"} · 已代理`)), kv("SSL/TLS", "完全"), kv("端口放行", h("span", { class: "mono" }, cf ? cf.port : "—")),
+          cdnRows(s),
           kv("解析维护", S.cfToken ? "自动（换 IP 后自动更新）" : h("a", { class: "lk", href: href("settings", "integrations") }, "手动 · 设置 Cloudflare 令牌后自动")))
         : h("div", { class: "empty" }, h("div", {}, "未设置 CDN 域名，IP 受限时没有备用线路"), h("div", { style: "margin-top:14px" }, h("a", { class: "btn", href: nodeHref(s.id, "settings") }, "设置域名"))))));
 }
@@ -1556,7 +1577,7 @@ function setNotify() {
   setHead(S.tg.configured && S.tg.chat ? "Telegram 已连接" : "未设置告警通道");
   const tgToken = h("input", { type: "password", autocomplete: "off", placeholder: S.tg.configured ? "已设置，留空不修改" : "" });
   const tgChat = h("input", { value: S.tg.chat, placeholder: "点“获取”自动填写" });
-  const ALERTS = [["节点离线 / 重新上线", "心跳中断 3 分钟以上"], ["Xray 异常 / 恢复", ""], ["IP 受限 / 恢复", "订阅自动切换线路"], ["直连持续 24 小时不稳定", ""], ["IP 变更", "订阅自动更新"],
+  const ALERTS = [["节点离线 / 重新上线", "心跳中断 3 分钟以上"], ["Xray 异常 / 恢复", ""], ["IP 受限 / 恢复", "订阅自动切换线路"], ["直连持续 24 小时不稳定", ""], ["CDN 线路不可用 / 恢复", "经 Cloudflare 实测"], ["IP 变更", "订阅自动更新"],
     ["出口代理不可达 / 恢复", ""], ["Reality 目标站更换", ""], ["用户流量用尽 / 到期", "已自动暂停"], ["面板登录与安全设置变更", ""]];
   return h("div", { class: "sgrid" },
     scard("Telegram", S.tg.configured && S.tg.chat ? pill("ok", "已连接") : S.tg.configured ? pill("warn", "缺少 Chat ID") : pill("idle", "未设置"),

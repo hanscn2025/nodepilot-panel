@@ -420,5 +420,45 @@ class GlobalpingTest(unittest.TestCase):
             self.assertFalse(agent.do_optimize("https://p", "t", {"cf_host": "x.example.com"}))
 
 
+class CdnTest(unittest.TestCase):
+    RT = [{"kind": "cf", "port": 2053, "params": {"path": "/a"}}, {"kind": "cfws", "port": 2083, "params": {"path": "/b"}}]
+
+    def line(self, reply, kind="cf"):
+        t = mock.MagicMock()
+        t.recv.side_effect = [reply, b""]
+        ctx = mock.MagicMock()
+        ctx.wrap_socket.return_value.__enter__.return_value = t
+        with mock.patch.object(agent.socket, "create_connection"), mock.patch.object(agent.ssl, "create_default_context", return_value=ctx):
+            return agent.test_cdn_line("104.16.0.1", "n1.example.com", kind, 2053, "/a")
+
+    def test_line(self):
+        self.assertTrue(self.line(b"HTTP/1.1 200 OK\r\nX-Padding: XXX\r\n\r\n")["ok"])
+        self.assertTrue(self.line(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "cfws")["ok"])
+        self.assertFalse(self.line(b"HTTP/1.1 200 OK\r\n\r\nhi")["ok"], "别的网站返回 200 不算通")
+        self.assertFalse(self.line(b"HTTP/1.1 200 OK\r\n\r\n", "cfws")["ok"])
+        for code, why in ((521, "放行端口 2053"), (522, "A 记录"), (400, "完全"), (526, "完全"), (403, "安全规则"), (404, "没有到达本节点")):
+            self.assertIn(why, self.line(f"HTTP/1.1 {code} x\r\n\r\n".encode())["err"])
+        self.assertIn("没有响应", self.line(b"")["err"])
+
+    def test_dns(self):
+        addr = lambda ip: mock.patch.object(agent.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (ip, 0))])
+        with mock.patch.object(agent.socket, "getaddrinfo", side_effect=agent.socket.gaierror):
+            self.assertEqual(agent.test_cdn("n1.example.com", self.RT)["dns"], "none")
+        with addr("203.0.113.10"):
+            self.assertEqual(agent.test_cdn("n1.example.com", self.RT)["dns"], "direct")
+        bad, good = {"ok": False, "ms": 0, "err": "x"}, {"ok": True, "ms": 9, "err": ""}
+        with addr("172.67.1.1"), mock.patch.object(agent.time, "sleep"), \
+             mock.patch.object(agent, "test_cdn_line", side_effect=[bad, good]) as m:
+            r = agent.test_cdn("n1.example.com", self.RT[:1])
+        self.assertEqual((r["dns"], r["lines"]["cf"]["ok"], m.call_count), ("proxied", True, 2), "失败先复测一次")
+
+    def test_skip_when_xray_down(self):
+        st = {"cf_host": "n1.example.com", "routes": self.RT, "cdn": {"at": 1}}
+        with mock.patch.object(agent, "xray_running", return_value=False), mock.patch.object(agent, "test_cdn") as m:
+            agent.check_cdn(st)
+        m.assert_not_called()
+        self.assertEqual(st["cdn"], {"at": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
