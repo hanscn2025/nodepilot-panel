@@ -208,6 +208,22 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(go(), 1, "出口代理的派生用户还要改路由，重启")
 
 
+class InstallTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "没有 bash")
+    def test_xray_restarted_only_when_unit_changes(self):
+        """截出安装脚本里写服务文件和重启的部分，换成临时目录、假 systemctl 来跑"""
+        with open(os.path.join(ROOT, "agent", "install.sh")) as f: s = f.read()
+        part = s[s.index("XRAY_UNIT_OLD="):s.index("systemctl enable --now nodepilot-agent")]
+        with tempfile.TemporaryDirectory() as d:
+            part = "set -euo pipefail\nsystemctl() { echo \"$*\"; }\n" + part.replace("/etc/systemd/system", d) + "\necho done\n"
+            def run():
+                out = subprocess.run(["bash", "-c", part], capture_output=True, text=True).stdout
+                self.assertIn("done", out); return "restart nodepilot-xray" in out
+            self.assertTrue(run()); self.assertFalse(run(), "服务文件没变，不重启")
+            with open(f"{d}/nodepilot-xray.service", "a") as f: f.write("# 旧版本\n")
+            self.assertTrue(run())
+
+
 class ProxyTest(unittest.TestCase):
     def test_http_outbound(self):
         l = {"id": 9, "host": "1.2.3.4", "port": 8080, "user": "u", "pass": "p"}

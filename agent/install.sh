@@ -57,6 +57,7 @@ if c.get("panel") != sys.argv[1]:
 PY
 fi
 
+XRAY_UNIT_OLD=$(cat /etc/systemd/system/nodepilot-xray.service 2>/dev/null || true)
 cat > /etc/systemd/system/nodepilot-xray.service <<'EOF'
 [Unit]
 Description=NodePilot xray
@@ -93,7 +94,10 @@ EOF
 
 systemctl daemon-reload
 systemctl enable nodepilot-xray >/dev/null 2>&1 || true
-systemctl is-active --quiet nodepilot-xray && systemctl restart nodepilot-xray
+# 只有服务文件变了才重启 xray：平时升级 agent 不让用户断线（配置有变化时 agent 自己会重启它）
+if [[ "$XRAY_UNIT_OLD" != "$(cat /etc/systemd/system/nodepilot-xray.service)" ]] && systemctl is-active --quiet nodepilot-xray; then
+  systemctl restart nodepilot-xray
+fi
 systemctl enable --now nodepilot-agent >/dev/null
 systemctl restart nodepilot-agent
 echo "NodePilot agent 已安装并启动。查看日志：journalctl -u nodepilot-agent -f"
