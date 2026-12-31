@@ -148,7 +148,7 @@ test("IP 受限：订阅只给 CDN 线路；连续 2 次正常后恢复直连", 
   assert.equal(names((await sub(user.sub_token, "v2ray")).data)[0], "洛杉矶-直连");
 });
 
-test("握手失败：能连上端口但握手失败按 IP 受限处理，不换端口；恢复后直连回来", async () => {
+test("握手失败：标为直连不稳定，订阅保留直连、CDN 排前面，不换端口；恢复后直连回到最前", async () => {
   const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
   const check = (ok, tcp) => call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
     { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port, cn_ok: ok, cn_tcp: tcp, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken });
@@ -159,10 +159,26 @@ test("握手失败：能连上端口但握手失败按 IP 受限处理，不换�
   assert.equal((await state()).servers[0].status, "ok", "中间复测正常就重新计");
   await check(3, 10);
   const s2 = (await state()).servers[0];
-  assert.equal(s2.status, "ip_blocked");
+  assert.equal(s2.status, "unstable");
+  assert.ok(s2.alerts.unstable.at, "记下开始时间");
   assert.equal(s2.routes.find((x) => x.kind === "reality").port, port, "回程丢包换端口没用，不换");
   assert.equal(s2.checks[0].detail.find((x) => x.port === port).cn_tcp, 10);
-  assert.ok(!names((await sub(user.sub_token, "v2ray")).data).includes("洛杉矶-直连"));
+  const un = names((await sub(user.sub_token, "v2ray")).data);
+  assert.match(un[0], /Cloudflare/, "CDN 排前面");
+  assert.equal(un.at(-1), "洛杉矶-直连", "直连保留在最后");
+  await check(9, 10);
+  assert.equal((await state()).servers[0].status, "unstable", "一次正常还不恢复");
+  await check(9, 10);
+  const back = (await state()).servers[0];
+  assert.equal(back.status, "ok"); assert.equal(back.alerts.unstable, undefined);
+  await check(3, 10); await check(3, 10);
+  assert.equal((await state()).servers[0].status, "unstable");
+  // 把开始时间改到 25 小时前：再失败一次就提醒，只提醒一次
+  const bk = (await api("GET", "/api/backup")).data, row = bk.tables.servers.find((x) => x.id === s.id), al = JSON.parse(row.alerts);
+  al.unstable.at -= 25 * 3600 * 1000; row.alerts = JSON.stringify(al);
+  assert.equal((await api("POST", "/api/restore", bk)).status, 200);
+  await check(3, 10); await check(3, 10);
+  assert.equal((await state()).events.filter((e) => e.msg.includes("持续 24 小时不稳定")).length, 1);
   assert.equal((await check(2, 2)).data.verdict, "port_blocked", "连端口都连不上才是端口受限");
   await check(9, 10); await check(9, 10);
   const s3 = (await state()).servers[0];
@@ -321,6 +337,36 @@ test("服务器资源：随心跳保存，状态里能读到", async () => {
   assert.deepEqual(m.hist[1], [2, 4.1, 41, 5, 46, 3000, 400, 20, 2]);
   await hello(srvToken, { applied_version: v });
   assert.equal((await state()).servers[0].metrics.hist.length, 2, "老 agent 不带资源数据时保留上一次的");
+});
+
+test("只读状态接口：要密钥，只给状态，不含敏感信息；重新生成和停用后旧密钥失效；不进备份", async () => {
+  const get = (key) => call("GET", "/api/status", undefined, { auth: false, agent: key });
+  assert.equal((await get()).status, 401, "没启用时不能读");
+  assert.equal((await call("POST", "/api/settings/status-key", {}, { auth: false })).status, 401, "没登录不能生成");
+  const { key } = (await api("POST", "/api/settings/status-key", {})).data;
+  assert.equal((await get()).status, 401);
+  assert.equal((await get("nps_wrong")).status, 401);
+  assert.equal((await get(srvToken)).status, 401, "节点令牌不能当状态密钥");
+  const st = await state();
+  await hello(srvToken, { applied_version: st.servers[0].version, metrics: { static: { uptime: 99, cores: 2, load: [0.1, 0.2, 0.3], mem_total: 2000, tcp: 7, model: "x" }, hist: [[1, 3.5, 40, 5, 20, 1000, 500, 18, 1]] } });
+  const r = await get(key);
+  assert.equal(r.status, 200);
+  const n = r.data.nodes[0];
+  assert.deepEqual(Object.keys(n).sort(), ["cpu", "disk", "hist", "id", "info", "last_seen", "mem", "name", "online", "rx", "tx", "uptime"]);
+  assert.deepEqual([n.name, n.online, n.cpu, n.mem, n.disk, n.rx, n.tx, n.uptime], [st.servers[0].name, true, 3.5, 40, 20, 1000, 500, 99]);
+  assert.deepEqual(n.hist, [[1, 3.5, 40, 1000, 500, 5, 20, 18, 1]]);
+  assert.deepEqual(n.info, { cores: 2, model: "x", load: [0.1, 0.2, 0.3], mem_used: 0, mem_total: 2000, disk_used: 0, disk_total: 0, swap_used: 0, swap_total: 0, tcp: 7, udp: 0 });
+  assert.ok(!JSON.stringify(r.data).includes(st.servers[0].public_ip), "不含 IP");
+  assert.equal((await call("GET", "/api/state", undefined, { auth: false, agent: key })).status, 401, "状态密钥不能读别的接口");
+  const s2 = await state();
+  assert.equal(s2.statusKey, true);
+  assert.ok(!JSON.stringify(s2).includes(key));
+  assert.ok(!(await api("GET", "/api/backup")).data.tables.settings.some((x) => x.k === "status_key"));
+  const key2 = (await api("POST", "/api/settings/status-key", {})).data.key;
+  assert.equal((await get(key)).status, 401);
+  assert.equal((await get(key2)).status, 200);
+  await api("POST", "/api/settings/status-key", { clear: true });
+  assert.equal((await get(key2)).status, 401);
 });
 
 test("用户节点范围：默认全部节点；指定后订阅和各节点配置只含所选节点；删除节点后自动去掉", async () => {

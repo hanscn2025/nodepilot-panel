@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.34.1";
+const PANEL_VERSION = "0.37.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -210,7 +210,7 @@ async function updateDns(env, host, ip) {
 // agent 上报的公网 IP 变了（通常是你在服务商后台换了 IP）
 async function onIpChange(env, s, oldIp, newIp) {
   const acts = new Set(JSON.parse(s.actions || "[]")); acts.add("check");
-  await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1, actions=? WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
+  await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1, actions=?, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
   let dns = "";
   if (s.cf_host) {
     const r = await updateDns(env, s.cf_host, newIp);
@@ -378,6 +378,23 @@ async function setup(req, env) {
 }
 
 /* ---------------- 面板 API ---------------- */
+// 给其他面板读的节点状态：只有编号、名称、在线、资源占用和近 15 分钟曲线，不含 IP、用户、线路和订阅
+async function publicStatus(req, env) {
+  const key = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
+  const want = await setting(env, "status_key");
+  if (!want || !key || (await sha256(key)) !== want) return bad("unauthorized", 401);
+  const rows = (await env.DB.prepare("SELECT id, name, last_seen, metrics FROM servers WHERE status!='new' ORDER BY id").all()).results;
+  return json({ nodes: rows.map((s) => {
+    const m = JSON.parse(s.metrics || "{}"), h = (m.hist || []).at(-1) || [], n = (x) => (Number.isFinite(x) ? x : 0);
+    // 样本格式和 agent 上报一致：[时间, CPU, 内存, 交换, 硬盘, 下载, 上传, TCP, UDP]
+    const g = m.static || {}, info = { cores: n(g.cores), model: String(g.model || "").slice(0, 60), load: (Array.isArray(g.load) ? g.load : []).map(n) };
+    for (const k of ["mem_used", "mem_total", "disk_used", "disk_total", "swap_used", "swap_total", "tcp", "udp"]) info[k] = n(g[k]);
+    return { id: s.id, info, hist: (m.hist || []).filter(Array.isArray).map((x) => [n(x[0]), n(x[1]), n(x[2]), n(x[5]), n(x[6]), n(x[3]), n(x[4]), n(x[7]), n(x[8])]),
+      name: s.name, online: !!s.last_seen && now() - s.last_seen < 150000, last_seen: s.last_seen || 0,
+      cpu: n(h[1]), mem: n(h[2]), disk: n(h[4]), rx: n(h[5]), tx: n(h[6]), uptime: n(m.static?.uptime) };
+  }) });
+}
+
 async function state(env) {
   const servers = (await env.DB.prepare("SELECT * FROM servers ORDER BY id").all()).results;
   const routes = (await env.DB.prepare("SELECT * FROM routes ORDER BY id").all()).results;
@@ -414,6 +431,7 @@ async function state(env) {
   const cfToken = !!(await setting(env, "cf_token"));
   const gpToken = !!(await setting(env, "gp_token"));
   const twofa = !!(await setting(env, "totp_secret"));
+  const statusKey = !!(await setting(env, "status_key"));
   const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
@@ -435,7 +453,7 @@ async function state(env) {
     s.month_users = new Set(mine.filter((r) => r.day >= month && r.user_id > 0 && r.b > 0).map((r) => r.user_id)).size;
   }
   for (const u of users) u.week = rows.filter((r) => r.user_id === u.id && r.day >= week).reduce((a, r) => a + r.b, 0);
-  return { servers, users, events, tg, cfToken, gpToken, twofa, ver, trend, now: now() };
+  return { servers, users, events, tg, cfToken, gpToken, statusKey, twofa, ver, trend, now: now() };
 }
 
 /* ---------------- 面板更新（经 GitHub） ----------------
@@ -514,7 +532,7 @@ async function runUpdate(env) {
    导出节点、线路、用户、加速线路、出口代理、CF 优选 IP 和设置；不含事件日志、检测记录、每日流量明细。
    登录密码、会话密钥、两步验证不导出也不导入：导入后仍用当前面板的密码登录。 */
 const BACKUP_TABLES = ["settings", "servers", "routes", "users", "landings", "relays", "cf_ips"];
-const BACKUP_SKIP = new Set(["pw", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest", "xray_releases"]);
+const BACKUP_SKIP = new Set(["pw", "status_key", "session_secret", "session_ver", "totp_secret", "totp_pending", "totp_last", "schema", "upd_latest", "upd_notified", "xray_latest", "xray_releases"]);
 async function exportBackup(env) {
   const tables = {};
   for (const t of BACKUP_TABLES) {
@@ -929,6 +947,14 @@ async function admin(req, env, url) {
     await setSetting(env, "gp_token", token);
     return json({ ok: true, limit: d?.rateLimit?.measurements?.create?.limit || 0, credits: d?.credits?.remaining || 0 });
   }
+  if (p === "/api/settings/status-key" && m === "POST") {
+    // 只存哈希，明文只在生成时返回一次；重新生成后旧密钥立即失效
+    if (body.clear) { await setSetting(env, "status_key", null); await event(env, null, "只读状态密钥已停用"); return json({ ok: true }); }
+    const key = "nps_" + randHex(24);
+    await setSetting(env, "status_key", await sha256(key));
+    await event(env, null, "已生成新的只读状态密钥");
+    return json({ key });
+  }
   if (p === "/api/settings/telegram/test" && m === "POST") {
     const r = await notify(env, null, "测试消息：告警通道正常");
     return r.ok ? json({ ok: true }) : bad(r.error);
@@ -1212,9 +1238,10 @@ async function agentHello(req, env, s) {
   return json(out);
 }
 
+const UNSTABLE_LONG = 24 * 3600 * 1000;   // 直连不稳定持续多久才提醒
 function portVerdict(x) {
   if (!x.in_tot || x.in_ok * 2 < x.in_tot) return "closed";
-  // 国内大多能连上端口、但多数握手失败：回程被丢包（换端口没用，按 IP 受限处理）
+  // 国内大多能连上端口、但多数握手失败：回程被丢包（换端口没用，按直连不稳定处理）
   if (x.cn_tcp != null && x.cn_tot && x.cn_ok * 2 < x.cn_tot && x.cn_tcp * 2 >= x.cn_tot) return "throttled";
   if (x.cn_tot && x.cn_ok * 5 <= x.cn_tot) return "blocked";
   if (x.cn_tot && x.cn_ok * 2 < x.cn_tot) return "partial";
@@ -1262,24 +1289,36 @@ async function agentCheck(req, env, s) {
   const prev = s.status;
   if (verdict === "port_blocked") {
     await rotateReality(env, s, "检测到直连端口被封，自动换端口", ["reality"], true);
-    await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
-  } else if (verdict === "throttled" && prev !== "ip_blocked" && s.ok_streak !== -1) {
+    await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(s.id).run();
+  } else if (verdict === "throttled" && prev === "ok" && s.ok_streak !== -1) {
     // 握手测试受国内晚高峰、探针自身网络影响大，第一次失败先不切，马上再测一次确认（ok_streak=-1 表示待确认）
     const acts = new Set(JSON.parse(s.actions || "[]")); acts.add("check");
     await env.DB.prepare("UPDATE servers SET ok_streak=-1, actions=? WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
-  } else if (verdict === "ip_blocked" || verdict === "throttled") {
+  } else if (verdict === "throttled") {
+    // 直连不稳定：多半是线路时好时坏，几小时内会自己恢复。订阅保留直连、只把 CDN 排到前面，让客户端自己选；
+    // 平时只记活动不推送，持续 24 小时才提醒
+    const t = JSON.parse(s.alerts || "{}").unstable;
+    if (prev !== "unstable" || !t) {
+      await env.DB.prepare("UPDATE servers SET status='unstable', ok_streak=0, alerts=json_set(alerts,'$.unstable',json(?)) WHERE id=?").bind(JSON.stringify({ at: now() }), s.id).run();
+      await event(env, s.id, `直连不稳定（国内 ${rr.cn_tcp}/${rr.cn_tot} 能连上端口，${rr.cn_ok} 个完成握手）${s.cf_host ? "，订阅已把 CDN 线路排到前面，直连保留" : ""}`);
+    } else {
+      const tell = !t.told && now() - t.at >= UNSTABLE_LONG;
+      if (tell) t.told = 1;
+      await env.DB.prepare("UPDATE servers SET ok_streak=0, alerts=json_set(alerts,'$.unstable',json(?)) WHERE id=?").bind(JSON.stringify(t), s.id).run();
+      if (tell) await event(env, s.id, "直连已持续 24 小时不稳定，可能需要更换 IP 或线路", true);
+    }
+  } else if (verdict === "ip_blocked") {
     if (prev !== "ip_blocked") {
-      await env.DB.prepare("UPDATE servers SET status='ip_blocked', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
-      await event(env, s.id, verdict === "throttled"
-        ? `直连握手测试失败（国内 ${rr.cn_tcp}/${rr.cn_tot} 能连上端口，只有 ${rr.cn_ok} 个完成握手，回程被丢包），订阅已切到 CDN 线路。换端口无效，可到服务商后台更换 IP`
-        : "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
+      await env.DB.prepare("UPDATE servers SET status='ip_blocked', ok_streak=0, version=version+1, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(s.id).run();
+      await event(env, s.id, "检测到 IP 受限，订阅已切到 CDN 线路。可到服务商后台更换 IP，换好后系统会自动识别新 IP", true);
     } else await env.DB.prepare("UPDATE servers SET ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (verdict === "ok") {
-    if (prev === "ip_blocked") {
+    if (prev === "ip_blocked" || prev === "unstable") {
       const streak = s.ok_streak + 1;
       if (streak >= 2) {
-        await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1 WHERE id=?").bind(s.id).run();
-        await event(env, s.id, "直连已恢复（连续 2 次检测正常），订阅恢复直连线路", true);
+        const told = prev === "ip_blocked" || !!JSON.parse(s.alerts || "{}").unstable?.told;   // 没推送过异常，恢复也不推送
+        await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, version=version+1, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(s.id).run();
+        await event(env, s.id, "直连已恢复（连续 2 次检测正常）", told);
       } else await env.DB.prepare("UPDATE servers SET ok_streak=? WHERE id=?").bind(streak, s.id).run();
     } else if (prev !== "ok" || s.ok_streak) await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
   } else if (rr && rr.verdict === "closed") {
@@ -1374,7 +1413,7 @@ async function nodeList(env, u) {
       const p = JSON.parse(hy.params);
       if (p.pin) direct.push({ t: "hy2", name: `${s.name}-Hy2`, server: s.public_ip, port: hy.port, uuid: u.uuid, sni: p.sni, pin: p.pin });
     }
-    const blocked = s.status === "ip_blocked";
+    const blocked = s.status === "ip_blocked", unstable = s.status === "unstable";
     if (s.cf_host && (cf || ws)) {
       // 优先级：服务器手填的 > agent 用国内探针测出的
       let ips = s.custom_ips ? s.custom_ips.split(/\s+/).filter(Boolean) : [];
@@ -1385,7 +1424,7 @@ async function nodeList(env, u) {
         if (ws) viaCf.push({ t: "ws", name, server: addr, port: ws.port, uuid: u.uuid, host: s.cf_host, path: JSON.parse(ws.params).path });
       }
     }
-    // 落地节点：每个落地一个节点（名字就是落地名）。平时走直连 Reality 入口，IP 受限时改走最快的 Cloudflare 入口；
+    // 落地节点：每个落地一个节点（名字就是落地名）。平时走直连 Reality 入口，IP 受限或直连不稳定时改走最快的 Cloudflare 入口；
     // 用派生 UUID，xray 按 UUID 把流量转到对应落地
     // 中转入口：和直连同一套 Reality 参数，只是地址换成中转入口；IP 受限时中转照样能用
     const rels = (await env.DB.prepare("SELECT r.*, v.public_ip AS vip FROM relays r LEFT JOIN servers v ON v.id=r.via_id WHERE r.server_id=? AND r.enabled=1 ORDER BY r.id").bind(s.id).all()).results.filter((r) => relayFor(r, u.id));
@@ -1401,12 +1440,14 @@ async function nodeList(env, u) {
     }
     const lands = (await env.DB.prepare("SELECT * FROM landings WHERE server_id=? AND enabled=1 ORDER BY id").bind(s.id).all()).results.filter((l) => landFor(l, u.id));
     const viaLand = [];
-    const entry = blocked ? (viaRelay.length ? [viaRelay[0]] : viaCf.filter((n) => n.server === viaCf[0]?.server)) : direct.filter((n) => n.t === "reality");
+    const safe = viaRelay.length ? [viaRelay[0]] : viaCf.filter((n) => n.server === viaCf[0]?.server);
+    const entry = blocked || (unstable && safe.length) ? safe : direct.filter((n) => n.t === "reality");
     for (const l of lands) {
       const id = await landUuid(u, l);
       for (const n of entry) viaLand.push({ ...n, uuid: id, land: l.name, name: l.name });
     }
     if (blocked) head.push(...viaRelay, ...viaChain, ...viaCf, ...viaLand);   // IP 受限：中转 → 机场前置 → CDN
+    else if (unstable) { head.push(...viaRelay, ...viaChain, ...viaCf, ...viaLand); tail.push(...direct); }   // 直连不稳定：直连保留，排到最后
     else { head.push(...direct, ...viaRelay, ...viaChain, ...viaLand); tail.push(...viaCf); }  // 正常：直连 → 中转 → 出口代理 → CDN
   }
   return [...head, ...tail];
@@ -1601,6 +1642,7 @@ export default {
         return bad("not found", 404);
       }
 
+      if (p === "/api/status" && req.method === "GET") return publicStatus(req, env);
       if (p === "/api/login" && req.method === "POST") return login(req, env);
       if (p === "/api/logout" && req.method === "POST")
         return json({ ok: true }, 200, { "set-cookie": "np_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
