@@ -671,10 +671,23 @@ const daysLeft = (u) => u.expire_at ? Math.ceil((u.expire_at - S.now) / 864e5) :
 const runOut = (u) => { const avg = (u.week || 0) / 7; return u.quota && avg > 0 ? Math.max(0, Math.ceil((u.quota - usedOf(u)) / avg)) : null; };
 
 /* 概览 */
-// 新面板的上手引导：添加节点 → VPS 上装 agent → 新建用户拿订阅，三步都完成后不再显示
+// workers.dev 在国内大多打不开，订阅会更新失败；越早换成自己的域名越好（之后换，发出去的订阅链接要重发）
+const onWorkersDev = /\.workers\.dev$/.test(location.hostname);
+const skipDomain = () => localStorage.getItem("np.skipdomain") === "1";
+const bindDomain = () => dialog("绑定自己的域名", h("div", {},
+  h("p", { style: "margin:14px 0 8px" }, "workers.dev 在国内大多打不开，客户端会更新不了订阅。需要一个托管在 Cloudflare 的域名。"),
+  h("ol", { style: "margin:0;padding-left:20px;line-height:1.9" },
+    h("li", {}, "打开 Cloudflare 后台的 Workers 和 Pages，进入 ", h("span", { class: "mono" }, location.hostname.split(".")[0])),
+    h("li", {}, "设置 → 域和路由 → 添加 → 自定义域"),
+    h("li", {}, "填一个子域名，例如 ", h("span", { class: "mono" }, "np.example.com")),
+    h("li", {}, "用新地址打开面板，重新登录"))),
+  [["关闭"], ["打开 Cloudflare 后台", () => { open("https://dash.cloudflare.com/?to=/:account/workers-and-pages", "_blank", "noopener"); return false; }, "pri"]],
+  skipDomain() ? [] : [["暂时跳过", () => { localStorage.setItem("np.skipdomain", "1"); setTimeout(() => render(true), 0); }]]);
+// 新面板的上手引导：（绑定域名 →）添加节点 → VPS 上装 agent → 新建用户拿订阅，都完成后不再显示
 function onboarding() {
   const installed = S.servers.some((s) => s.last_seen), pending = S.servers.find((s) => !s.last_seen);
   const steps = [
+    ...(onWorkersDev ? [["绑定自己的域名", "当前的 workers.dev 地址在国内大多打不开", skipDomain(), () => btn("查看步骤", bindDomain, "pri")]] : []),
     ["添加节点", "一个节点对应一台 VPS", !!S.servers.length, () => btn("添加节点", addNode, "pri", "plus")],
     ["在 VPS 上安装 Agent", "以 root 运行安装命令，1～2 分钟后节点上线", installed, () => pending ? btn("安装命令", () => resetToken(pending)) : null],
     ["新建用户并分享订阅", "把订阅导入客户端即可使用", !!S.users.length, () => btn("新建用户", addUser, "pri", "plus")],
@@ -682,7 +695,7 @@ function onboarding() {
   if (steps.every((x) => x[2])) return null;
   const cur = steps.findIndex((x) => !x[2]);
   return h("div", { class: "card" },
-    h("div", { class: "card-h" }, h("h3", {}, "开始使用"), h("span", { class: "sp" }), h("span", { class: "mute sm" }, `${steps.filter((x) => x[2]).length} / 3`)),
+    h("div", { class: "card-h" }, h("h3", {}, "开始使用"), h("span", { class: "sp" }), h("span", { class: "mute sm" }, `${steps.filter((x) => x[2]).length} / ${steps.length}`)),
     steps.map(([t, d, done, a], i) => h("div", { class: "step" + (done ? " done" : i === cur ? " cur" : "") },
       h("div", { class: "n" }, done ? ic("check") : String(i + 1)),
       h("div", { class: "x" }, h("div", { class: "t" }, t), h("div", { class: "mute sm" }, d)),
@@ -765,6 +778,7 @@ function attention() {
     if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
   if (S.ver.latest && verLt(S.ver.panel, S.ver.latest)) A("info", `NodePilot 有新版本 v${S.ver.latest}`, (S.ver.pending?.[0]?.notes || []).slice(0, 2).join("；") || `当前 v${S.ver.panel}`, "查看更新", () => go("settings", "update"), "up");
+  if (onWorkersDev && S.users.length) A("warn", "订阅地址在国内大多打不开", "当前用的是 workers.dev 地址，客户端可能更新不了订阅。", "绑定域名", bindDomain, "globe");
   if (S.backup.on && S.backup.err) A("warn", "加密备份没能发到 Telegram", S.backup.err, "查看", () => go("settings", "backup"), "alert");
   if (S.backup.last && S.now - S.backup.last > 2 * 864e5) A("warn", "自动备份已停止", `上次备份在 ${fmtTime(S.backup.last)}。`, "查看", () => go("settings", "backup"), "alert");
   if (S.servers.some((x) => x.gp_info?.bad)) A("warn", "Globalping 令牌无效", "封锁检测已改用各节点的免费额度。", "更新令牌", () => go("settings", "integrations"), "key");
@@ -873,7 +887,7 @@ function overviewBar(att) {
 }
 function pageOverview() {
   const att = attention(), guide = onboarding();
-  const on = S.servers.filter(online).length, act1 = S.users.filter((u) => userState(u)[1] === "ok").length;
+  const on = S.servers.filter(online).length, off = S.servers.filter((x) => x.last_seen && !online(x)).length, act1 = S.users.filter((u) => userState(u)[1] === "ok").length;
   const today = S.servers.reduce((a, s) => a + (s.today || 0), 0), month = S.servers.reduce((a, s) => a + (s.month || 0), 0), yest = trendDays(2)[0].bytes;
   const soon = S.users.filter((u) => u.enabled && daysLeft(u) != null && daysLeft(u) > 0 && daysLeft(u) <= 7).length;
   $("#pageBar").replaceChildren(overviewBar(att));
@@ -889,7 +903,7 @@ function pageOverview() {
     guide,
     h("div", { class: "stats" },
       rc(href("nodes"), "server", "在线节点", [String(on), h("small", {}, `/ ${S.servers.length}`)],
-        !S.servers.length ? "还没有节点" : on === S.servers.length ? "全部在线" : h("span", { class: "c-bad" }, `${S.servers.length - on} 个离线`),
+        !S.servers.length ? "还没有节点" : on === S.servers.length ? "全部在线" : off ? h("span", { class: "c-bad" }, `${off} 个离线`) : `${S.servers.length - on} 个待安装`,
         mm(`运行正常 ${S.servers.filter((x) => nodeSt(x)[1] === "ok").length}`, `异常 ${S.servers.filter((x) => x.status !== "new" && nodeSt(x)[1] !== "ok").length}`),
         bar(S.servers.map((x) => [nodeSt(x)[1], `${x.name} ${nodeSt(x)[0]}`]))),
       rc(href("users"), "users", "有效用户", [String(act1), h("small", {}, `/ ${S.users.length}`)], soon ? h("span", { class: "c-warn" }, `${soon} 个 7 天内到期`) : "无即将到期",
@@ -899,7 +913,7 @@ function pageOverview() {
         pct == null ? `本月 ${fmtBytes(month)}` : h("span", {}, h("span", { class: pct >= 0 ? "c-ok" : "c-bad" }, `${pct >= 0 ? "↑" : "↓"} ${Math.abs(pct)}%`), ` 较昨日 · 本月 ${fmtBytes(month)}`),
         mm(`14 天日均 ${fmtBytes(days.reduce((a, x) => a + x, 0) / 14)}`, `峰值 ${fmtBytes(Math.max(...days))}`), lineSvg(days, null, 46)),
       rc(href("nodes"), "activity", "实时网速", rx.length ? unit(fmtRate(rx.at(-1) + tx.at(-1))) : "—",
-        rx.length ? `↓ ${fmtRate(rx.at(-1))} · ↑ ${fmtRate(tx.at(-1))} · 连接 ${tcp.at(-1)}` : "节点 Agent 升级到 0.22.0 后显示",
+        rx.length ? `↓ ${fmtRate(rx.at(-1))} · ↑ ${fmtRate(tx.at(-1))} · 连接 ${tcp.at(-1)}` : S.servers.some((x) => x.last_seen) ? "等待节点上报" : "还没有节点上线",
         mm(rx.length ? `近 15 分钟峰值 ${fmtRate(Math.max(...rx.map((x, i) => x + tx[i])))}` : "", `${S.servers.filter((x) => online(x) && x.metrics?.hist?.length).length} 个节点`),
         lineSvg(rx.length ? rx.map((x, i) => x + tx[i]) : [0], null, 46))),
     h("div", { class: "cols21" }, trendCard(),
@@ -1262,12 +1276,15 @@ function showInstall(token, id) {
     h("div", { class: "row", style: "flex-wrap:nowrap;align-items:stretch" }, h("div", { class: "code mono sp" }, cmd), btn("复制", () => copy(cmd), "", "copy")),
     h("div", { class: "note" }, "命令包含接入令牌，只显示这一次。"), st),
     [["稍后再装"]]);
+  const t0 = Date.now(), help = h("div", { class: "note hide" }, "还没连上？在 VPS 上查看日志：", h("span", { class: "mono" }, "journalctl -u nodepilot-agent -n 30"));
+  st.after(help);
   const t = setInterval(async () => {
     if (!d.open) return clearInterval(t);
+    if (Date.now() - t0 > 180e3) help.classList.remove("hide");
     try { S = await api("GET", "/api/state"); } catch (e) { return; }
     const s = S.servers.find((x) => x.id === id);
     if (s && s.last_seen) {
-      clearInterval(t);
+      clearInterval(t); help.remove();
       st.replaceChildren(h("span", { class: "sev ok", style: "width:22px;height:22px;border-radius:6px" }, ic("check")), `${s.name} 已上线`, h("span", { class: "sp" }), btn("查看节点", () => { d.close(); goHash(nodeHref(id)); }, "pri sm"));
       st.classList.add("done");
     }
