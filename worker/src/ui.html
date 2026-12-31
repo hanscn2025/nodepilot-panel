@@ -564,7 +564,7 @@ $("#loginForm").addEventListener("submit", async (e) => {
 
 /* ---------- 状态定义 ---------- */
 const NODE_ST = { new: ["待安装", "idle"], ok: ["运行正常", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], unstable: ["直连不稳定", "warn"] };
-const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], throttled: ["握手失败", "bad"], unknown: ["结果不确定", "idle"] };
+const VERDICT = { ok: ["可访问", "ok"], port_blocked: ["端口受限", "warn"], ip_blocked: ["IP 受限", "bad"], throttled: ["握手失败", "bad"], closed: ["端口未放行", "bad"], unknown: ["结果不确定", "idle"] };
 const PROTO = {
   reality: ["直连线路", "VLESS Reality", "主力线路，速度最快"],
   hy2: ["UDP 直连", "Hysteria2", "部分网络更快，但更容易被识别"],
@@ -573,7 +573,10 @@ const PROTO = {
   ss: ["机场链式落地", "Shadowsocks", "让机场节点经本节点出去，不进订阅"],
 };
 const online = (s) => s.last_seen && S.now - s.last_seen < 150000;   // 心跳每 60 秒一次，允许漏一次
-const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
+// 外网连不上直连端口（安全组或防火墙没放行），连续两次才算
+const portShut = (s) => s.xray_running && s.alerts.closed?.n >= 2;
+const shutHelp = (s) => `到 VPS 服务商后台的安全组放行 TCP 20000-60000${s.cf_host ? " 和 " + s.routes.filter((r) => ["cf", "cfws"].includes(r.kind) && r.enabled).map((r) => r.port).join("、") : ""}，VPS 上有防火墙也要放行。`;
+const nodeSt = (s) => s.status !== "new" && !online(s) ? ["离线", "bad"] : portShut(s) ? ["端口未放行", "bad"] : NODE_ST[s.status] || [s.status, "idle"];
 const allRelays = () => S.servers.flatMap((s) => s.relays.map((r) => ({ ...r, landing: s })));
 const relayEntry = (r) => r.sub_url ? (r.info.total ? `机场 · ${r.info.matched} / ${r.info.total} 个节点` : "机场订阅")
   : r.entry_host ? `${r.entry_host}:${r.port}` : `（等待 ${r.via_name} 上报 IP）:${r.port}`;
@@ -758,6 +761,7 @@ const cdnErr = (s) => s.cdn_info.err || Object.entries(s.cdn_info.lines || {}).f
 function curLine(s) {
   if (s.status === "new") return [h("span", { class: "mute" }, "待安装")];
   if (!online(s)) return [h("span", { class: "faint" }, "—")];
+  if (portShut(s)) return [cdnOn(s) && !cdnDown(s) ? "CDN" : h("span", { class: "faint" }, "—")];
   if (s.status === "ip_blocked") return [h("span", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ic("shieldok"), "已自动切到 CDN")];
   if (s.status === "unstable") return [s.cf_host && !cdnDown(s) ? "CDN 优先" : "直连"];
   if (s.status === "port_blocked") return [h("span", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, ic("shieldok"), "端口受限，自动换端口")];
@@ -776,12 +780,13 @@ function attention() {
     }
     if (!s.xray_running && s.xray_stopped) A("info", `${s.name} 的 Xray 已手动停止`, "这个节点的线路暂时不可用，启动后恢复。", "启动", xrayAct(s, "start_xray", "已通知，几秒内启动"), "play");
     else if (!s.xray_running) A("bad", `${s.name} 的 Xray 未运行`, "Agent 会自动尝试重启；持续出现请查看节点活动记录。", "查看节点", node, "cpu");
+    if (portShut(s)) A("bad", `${s.name} 的直连端口没有放行`, shutHelp(s), "重新检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果"), "shield");
     if (s.status === "ip_blocked") A("warn", `${s.name} IP 受限`, "订阅已自动切到 CDN 线路。更换 VPS 的 IP 后点「已更换 IP」，直连会自动恢复。", "已更换 IP",
       act(async () => { await api("POST", `/api/servers/${s.id}/action`, { action: "refresh_ip" }); toast("已通知，几秒内识别新 IP"); }), "shield");
-    if (s.status === "unstable" && S.now - (s.alerts.unstable?.at || S.now) >= 86400e3) A("warn", `${s.name} 直连持续不稳定`, "已超过 24 小时，可能需要更换 IP 或线路。", "查看节点", node, "signal");
+    if (s.status === "unstable" && !portShut(s) && S.now - (s.alerts.unstable?.at || S.now) >= 86400e3) A("warn", `${s.name} 直连持续不稳定`, "已超过 24 小时，可能需要更换 IP 或线路。", "查看节点", node, "signal");
     if (cdnBad(s) && s.xray_running) A(s.status === "ip_blocked" ? "bad" : "warn", `${s.name} 的 CDN 线路${cdnDown(s) ? "" : "部分"}不可用`, cdnErr(s), "查看", () => goHash(nodeHref(s.id, "lines")), "cloud");
     // 直连整体正常、但某家运营商握手全部失败：订阅仍保留直连（其他运营商要用），提醒这家的用户改用 CDN
-    const dead = s.status === "ok" ? deadIsps(s) : [];
+    const dead = s.status === "ok" && !portShut(s) ? deadIsps(s) : [];
     if (dead.length) A("warn", `${s.name} 的直连在${dead.join("、")}网络不可用`, `${dead.join("、")}用户请改用 Cloudflare 优选节点，其他运营商不受影响。`, "查看节点", node, "signal");
     if (s.last_error) A("warn", `${s.name} 配置异常`, s.last_error, "查看节点", node, "alert");
     if (agentManual(s)) A("warn", `${s.name} 的 Agent 需要手动升级`, `当前 ${s.agent_version}，不支持远程升级。`, "升级", () => upgradeAgent(s), "up");
@@ -1005,8 +1010,9 @@ function pageNode(s, tab) {
 }
 function nodeBanners(s) {
   const out = [];
+  if (portShut(s) && online(s)) out.push(h("div", { class: "notice bad" }, ic("shield"), h("span", { class: "sp" }, `外网连不上直连端口 ${s.alerts.closed.port}。${shutHelp(s)}`), btn("重新检测", nodeAct(s, "check", "已安排，约 1 分钟后出结果"), "sm")));
   if (s.status === "ip_blocked") out.push(h("div", { class: "notice warn" }, ic("shieldok"), h("span", { class: "sp" }, "IP 受限，订阅已自动切到 CDN 线路。更换 IP 后直连会自动恢复。"), btn("已更换 IP", nodeAct(s, "refresh_ip", "已通知，几秒内识别新 IP"), "sm")));
-  if (s.status === "unstable") out.push(h("div", { class: "notice warn" }, ic("signal"), h("span", { class: "sp" }, !s.cf_host ? "直连不稳定。设置 CDN 域名后有备用线路。" : cdnDown(s) ? "直连不稳定，CDN 线路也不可用。" : "直连不稳定，订阅里 CDN 线路已排到前面，直连保留。")));
+  if (s.status === "unstable" && !portShut(s)) out.push(h("div", { class: "notice warn" }, ic("signal"), h("span", { class: "sp" }, !s.cf_host ? "直连不稳定。设置 CDN 域名后有备用线路。" : cdnDown(s) ? "直连不稳定，CDN 线路也不可用。" : "直连不稳定，订阅里 CDN 线路已排到前面，直连保留。")));
   if (s.status !== "new" && !online(s)) out.push(h("div", { class: "notice bad" }, ic("alert"), h("span", { class: "sp" }, `已离线 ${dur(S.now - s.last_seen)}，Agent 停止上报心跳。检查 VPS 是否开机、网络是否正常。`)));
   if (s.last_error) out.push(h("div", { class: "notice warn" }, ic("alert"), h("span", { class: "sp" }, s.last_error)));
   return out.length ? h("div", { class: "stack", style: "margin-bottom:16px" }, out) : null;

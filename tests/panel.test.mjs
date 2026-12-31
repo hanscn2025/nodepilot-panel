@@ -294,6 +294,37 @@ test("CDN 实测：连续 2 轮失败才告警；CDN 全断时直连不稳定也
   await api("PATCH", `/api/servers/${srvId}`, { cf_host: "n1.example.com" });
 });
 
+test("端口没放行：复测确认后提示一次，放行后自动消失", async () => {
+  const get = async () => (await state()).servers[0], port = (await get()).routes.find((x) => x.kind === "reality").port;
+  const check = async (inOk, inTot = 8) => (await call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port, cn_ok: inOk ? 10 : 0, cn_tcp: inOk ? 10 : 0, cn_tot: 10, in_ok: inOk, in_tot: inTot }] }, { auth: false, agent: srvToken })).data.verdict;
+  const evs = async () => (await state()).events.filter((e) => e.msg.startsWith("外网连不上直连端口")).length;
+  await hello(srvToken, { applied_version: (await get()).version });
+  assert.equal(await check(0, 0), "unknown", "没有海外结果不能下结论");
+  assert.equal((await get()).alerts.closed, undefined);
+  assert.equal(await check(0), "closed"); assert.equal(await evs(), 0);
+  assert.ok((await hello(srvToken, { applied_version: (await get()).version })).actions.includes("check"), "马上复测");
+  await check(0); await check(0);
+  assert.equal(await evs(), 1, "只提醒一次"); assert.equal((await get()).alerts.closed.n, 3);
+  assert.equal((await get()).routes.find((x) => x.kind === "reality").port, port, "不换端口");
+  assert.equal(await check(8), "ok");
+  assert.equal((await get()).alerts.closed, undefined);
+  assert.ok((await state()).events[0].msg.includes("已放行"));
+});
+
+test("改过 SSH 端口的 VPS：换了新端口还是不通就判为 IP 受限，不再反复换端口", async () => {
+  const get = async () => (await state()).servers[0], port = async () => (await get()).routes.find((x) => x.kind === "reality").port;
+  const check = async (cn) => (await call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [
+    { port: 22, cn_ok: 0, cn_tot: 10, in_ok: 0, in_tot: 8 }, { port: await port(), cn_ok: cn, cn_tcp: cn, cn_tot: 10, in_ok: 8, in_tot: 8 }] }, { auth: false, agent: srvToken })).data.verdict;
+  const p0 = await port();
+  assert.equal(await check(0), "port_blocked"); const p1 = await port(); assert.notEqual(p1, p0);
+  assert.ok((await hello(srvToken, { applied_version: (await get()).version })).actions.includes("check"), "马上测新端口");
+  assert.equal(await check(0), "ip_blocked"); assert.equal(await check(0), "ip_blocked");
+  assert.equal(await port(), p1); assert.equal((await get()).status, "ip_blocked");
+  await check(10); await check(10);
+  assert.equal((await get()).status, "ok");
+});
+
 test("直连测试按运营商保存：电信 / 联通 / 移动分开，非法字段丢弃", async () => {
   const s = (await state()).servers[0], port = s.routes.find((x) => x.kind === "reality").port;
   const isp = { "电信": [4, 4], "联通": [2, 3], "移动": [3, 3], "黑客": [1, 1] };

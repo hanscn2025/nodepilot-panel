@@ -18,7 +18,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.47.1";
+const PANEL_VERSION = "0.48.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const XRAY_GOOD = (AGENT.match(/^XRAY_GOOD = "([\d.]+)"/m) || [])[1] || "";   // 推荐内核，同样从 agent.py 里读
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
@@ -1502,6 +1502,12 @@ async function agentWait(env, s) {
   return json({ wake: false });
 }
 
+// 给节点下一条指令，agent 几秒内收到
+async function addAction(env, s, a) {
+  const r = await env.DB.prepare("SELECT actions FROM servers WHERE id=?").bind(s.id).first();
+  await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...new Set([...JSON.parse(r?.actions || "[]"), a])]), s.id).run();
+}
+
 async function agentCheck(req, env, s) {
   const b = await req.json().catch(() => ({}));
   const res = (Array.isArray(b.results) ? b.results : []).slice(0, 10).map((x) => ({
@@ -1520,24 +1526,45 @@ async function agentCheck(req, env, s) {
   const bakBlocked = !!bak && res.find((x) => x.port === bak.port)?.verdict === "blocked";
   const ctrlBad = !b.ctrl_tot || b.ctrl_ok * 2 < b.ctrl_tot;
 
+  // 海外也完全连不上：不是被封，是云厂商安全组或 VPS 防火墙没放行端口（Xray 没运行时另有告警）
+  const shut = !!rr && rr.in_tot >= 3 && !rr.in_ok && !!s.xray_running && !s.xray_stopped;
+  // 改过 SSH 端口的 VPS，22 端口判断不了 IP 有没有被封：换了新端口马上又不通，就是 IP 受限，不再一直换端口
+  const last = await env.DB.prepare("SELECT verdict, detail, at FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 1").bind(s.id).first();
+  const again = !!rr && ssh?.verdict === "closed" && (s.status === "ip_blocked"
+    || (last?.verdict === "port_blocked" && now() - last.at < 3 * 3600e3 && !JSON.parse(last.detail).some((x) => x.port === rr.port)));
+
   let verdict = "unknown";
-  if (!ctrlBad && rr && ssh) {
+  if (shut) verdict = "closed";
+  else if (!ctrlBad && rr && ssh) {
     if (rr.verdict === "throttled") verdict = "throttled";
-    else if (rr.verdict === "blocked" && ssh.verdict === "blocked") verdict = "ip_blocked";
+    else if (rr.verdict === "blocked" && (ssh.verdict === "blocked" || again)) verdict = "ip_blocked";
     else if (rr.verdict === "blocked") verdict = "port_blocked";
     else if (rr.verdict === "ok" || rr.verdict === "partial") verdict = ssh.verdict === "blocked" ? "ip_blocked" : "ok";
   }
   await env.DB.prepare("INSERT INTO checks (server_id, at, verdict, detail) VALUES (?,?,?,?)").bind(s.id, now(), verdict, JSON.stringify(res)).run();
   await env.DB.prepare("DELETE FROM checks WHERE server_id=? AND id NOT IN (SELECT id FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 200)").bind(s.id, s.id).run();
 
+  // 端口没放行：马上复测一次，两次都不通才提醒；同一个端口只提醒一次
+  const shutOld = JSON.parse(s.alerts || "{}").closed;
+  if (shut) {
+    const n = shutOld?.port === rr.port ? shutOld.n + 1 : 1;
+    await env.DB.prepare("UPDATE servers SET alerts=json_set(alerts,'$.closed',json(?)) WHERE id=?").bind(JSON.stringify({ port: rr.port, n }), s.id).run();
+    if (n === 1) await addAction(env, s, "check");
+    if (n === 2) await event(env, s.id, `外网连不上直连端口 ${rr.port}：请在 VPS 服务商后台的安全组和 VPS 防火墙里放行 TCP 20000-60000`, true);
+  } else if (shutOld && rr?.in_ok) {
+    await env.DB.prepare("UPDATE servers SET alerts=json_remove(alerts,'$.closed') WHERE id=?").bind(s.id).run();
+    if (shutOld.n >= 2) await event(env, s.id, "直连端口已放行，外网可以连上", true);
+  }
+
   const prev = s.status;
   if (verdict === "port_blocked") {
     await rotateReality(env, s, "检测到直连端口被封，自动换端口", bakBlocked ? ["reality", "reality2"] : ["reality"], true);
+    if (ssh.verdict === "closed") await addAction(env, s, "check");      // 马上测新端口，确认是端口还是 IP 的问题
     await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0, alerts=json_remove(alerts,'$.unstable') WHERE id=?").bind(s.id).run();
   } else if (verdict === "throttled" && prev === "ok" && s.ok_streak !== -1) {
     // 握手测试受国内晚高峰、探针自身网络影响大，第一次失败先不切，马上再测一次确认（ok_streak=-1 表示待确认）
-    const acts = new Set(JSON.parse(s.actions || "[]")); acts.add("check");
-    await env.DB.prepare("UPDATE servers SET ok_streak=-1, actions=? WHERE id=?").bind(JSON.stringify([...acts]), s.id).run();
+    await env.DB.prepare("UPDATE servers SET ok_streak=-1 WHERE id=?").bind(s.id).run();
+    await addAction(env, s, "check");
   } else if (verdict === "throttled") {
     // 直连不稳定：多半是线路时好时坏，几小时内会自己恢复。订阅保留直连、只把 CDN 排到前面，让客户端自己选；
     // 平时只记活动不推送，持续 24 小时才提醒
@@ -1566,8 +1593,6 @@ async function agentCheck(req, env, s) {
         await event(env, s.id, "直连已恢复（连续 2 次检测正常）", told);
       } else await env.DB.prepare("UPDATE servers SET ok_streak=? WHERE id=?").bind(streak, s.id).run();
     } else if (prev !== "ok" || s.ok_streak) await env.DB.prepare("UPDATE servers SET status='ok', ok_streak=0 WHERE id=?").bind(s.id).run();
-  } else if (rr && rr.verdict === "closed") {
-    await event(env, s.id, `直连端口 ${rr.port} 海外也连不上：Xray 没在运行或被防火墙拦截`, true);
   }
   return json({ verdict });
 }
