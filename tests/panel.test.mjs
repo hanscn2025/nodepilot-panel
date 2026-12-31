@@ -413,6 +413,7 @@ test("发版检查：面板版本号和更新日志第一条一致，状态里�
   assert.ok(h.actions.includes("upgrade_xray"), "升级内核指令随心跳下发给 Agent");
   assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "xray_switch", version: "25;rm -rf /" })).status, 400, "版本号要校验");
   assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "xray_switch", version: "v25.3.6" })).status, 200);
+  assert.match((await state()).ver.xray, /^\d+\.\d+\.\d+$/, "面板从 agent.py 读到推荐内核版本");
   const h2 = await hello(srvToken, { applied_version: st.servers[0].version, xray_version: "25.3.6" });
   assert.ok(h2.actions.includes("xray:25.3.6"), "切换指令随心跳下发");
   assert.equal((await api("POST", `/api/servers/${srvId}/action`, { action: "restart_xray" })).status, 200);
@@ -527,7 +528,7 @@ test("自动备份：定时存一份、可下载和恢复；恢复前先存当�
   const cron = () => fetch(BASE + "/__scheduled?cron=*/5+*+*+*+*");
   const get = async () => (await api("GET", "/api/backups")).data.list;
   await cron();
-  for (let i = 0; i < 60 && !(await get()).length; i++) await new Promise((r) => setTimeout(r, 500));
+  for (let i = 0; i < 60 && !(await get()).some((x) => x.kind === "auto"); i++) await new Promise((r) => setTimeout(r, 500));
   await cron(); await new Promise((r) => setTimeout(r, 1500));
   const list = await get();
   const auto = list.filter((x) => x.kind === "auto");

@@ -18,8 +18,9 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.46.0";
+const PANEL_VERSION = "0.47.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
+const XRAY_GOOD = (AGENT.match(/^XRAY_GOOD = "([\d.]+)"/m) || [])[1] || "";   // 推荐内核，同样从 agent.py 里读
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
 const UPSTREAM = "hanscn2025/nodepilot-panel";
@@ -505,7 +506,7 @@ async function state(env) {
   const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: set.agent_auto !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
     ghRepo: set.gh_repo || "", ghToken: !!set.gh_token,
-    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse(set.xray_latest || "{}").v || "",
+    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: XRAY_GOOD,
     xrayList: JSON.parse(set.xray_releases || "{}").list || [], xraySwitchMin: XRAY_SWITCH_MIN };
   // 最近 30 天的流量明细（北京时间）：总趋势、每个节点每天、每个用户近 7 天、本月
   const dayAgo = (n) => new Date(now() + 8 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
@@ -568,15 +569,6 @@ async function xrayReleases(env, force) {
   return list.length ? list : c.list || [];
 }
 const XRAY_SWITCH_MIN = "0.19.0";   // 能切换指定版本、重启内核的最低 agent 版本
-// Xray 官方最新版本：读 releases/latest 的跳转地址（不占 GitHub API 额度），缓存 1 天
-async function xrayLatest(env, force) {
-  const c = JSON.parse((await setting(env, "xray_latest")) || "{}");
-  if (!force && c.v && now() - c.at < 864e5) return c.v;
-  const r = await fetch("https://github.com/XTLS/Xray-core/releases/latest", { redirect: "manual", headers: { "user-agent": "NodePilot" }, signal: AbortSignal.timeout(6000) }).catch(() => null);
-  const m = (r?.headers.get("location") || "").match(/\/tag\/v?([\d.]+)$/);
-  if (m) await setSetting(env, "xray_latest", JSON.stringify({ v: m[1], at: now() }));
-  return m ? m[1] : c.v || null;
-}
 const KEEP = new Set(["wrangler.toml", "wrangler.json", "wrangler.jsonc"]);   // 用户仓库里的部署配置不覆盖
 async function runUpdate(env) {
   const token = await setting(env, "gh_token"), repo = await setting(env, "gh_repo");
@@ -833,8 +825,7 @@ async function admin(req, env, url) {
       if (!s.agent_version || verLt(s.agent_version, "0.18.0")) return bad("先把这个节点的 Agent 升级到 0.18.0 以上");
       const acts = new Set(JSON.parse(s.actions)); acts.add("upgrade_xray");
       await env.DB.prepare("UPDATE servers SET actions=? WHERE id=?").bind(JSON.stringify([...acts]), id).run();
-      const to = await xrayLatest(env);
-      await event(env, id, `Xray 内核升级：${s.xray_version || "未知"} → ${to || "最新版"}`);
+      await event(env, id, `Xray 内核升级：${s.xray_version || "未知"} → ${XRAY_GOOD}`);
       return json({ ok: true });
     }
     if (a === "check" || a === "optimize" || a === "test_lands" || a === "test_relays" || a === "test_cdn") {
@@ -1161,7 +1152,7 @@ async function admin(req, env, url) {
     const x = await sendBackup(env);     // 设好后马上发一份，确认真的能收到
     return x.ok ? json({ ok: true }) : bad("发送失败：" + x.error);
   }
-  if (p === "/api/update/check" && m === "POST") { await xrayLatest(env, true); await xrayReleases(env, true); return json({ latest: await latestVersion(env, true) }); }
+  if (p === "/api/update/check" && m === "POST") { await xrayReleases(env, true); return json({ latest: await latestVersion(env, true) }); }
   if (p === "/api/update/config" && m === "POST") {
     if (body.clear) { await setSetting(env, "gh_token", null); await setSetting(env, "gh_repo", null); return json({ ok: true }); }
     const repo = String(body.repo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/$/g, "");
@@ -1608,7 +1599,6 @@ async function agentTraffic(req, env, s) {
 
 // 有新版本时记一条事件并推送一次（带更新内容）
 async function checkUpdates(env) {
-  await xrayLatest(env).catch(() => {});
   await xrayReleases(env).catch(() => {});
   const v = await latestVersion(env).catch(() => null);
   if (!v || !verLt(PANEL_VERSION, v) || (await setting(env, "upd_notified")) === v) return;

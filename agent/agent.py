@@ -9,7 +9,8 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.29.0"
+VERSION = "0.30.0"
+XRAY_GOOD = "26.11.9"       # 推荐内核：完整测过的版本。首次安装和默认升级都用它；面板也从这里读，测过新版后只改这一处
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -103,20 +104,12 @@ def sh(*cmd, check=False):
 XRAY_FILES = ("np-xray", "geoip.dat", "geosite.dat")
 
 
-def xray_latest_tag():
-    st, body = http("GET", "https://api.github.com/repos/XTLS/Xray-core/releases/latest")
-    if st != 200:
-        raise RuntimeError("取不到 xray 最新版本")
-    return json.loads(body)["tag_name"]
-
-
 def ensure_xray():
     if os.path.exists(XRAY):
         return
     log("下载 xray …")
-    tag = xray_latest_tag()
-    download_xray(tag, XRAY_DIR)
-    log("xray 已安装：", tag)
+    download_xray("v" + XRAY_GOOD, XRAY_DIR)
+    log("xray 已安装：", XRAY_GOOD)
 
 
 def download_xray(tag, dest):
@@ -165,11 +158,21 @@ def xray_control(acts, state, err):
     return err
 
 
+def kernel_test(xray):
+    """用新内核按现在的伪装站点真实连一次。现有内核也连不通时说明是站点或网络的问题，不算新内核不行"""
+    for i in load(XRAY_CONF, {}).get("inbounds", []):
+        r = i.get("streamSettings", {}).get("realitySettings")
+        if r:
+            host = r["dest"].rsplit(":", 1)[0]
+            return real_test(host, xray=xray) or not real_test(host)
+    return True
+
+
 def upgrade_xray(tag=None):
-    """切换 Xray 内核到指定版本（不指定则为最新版，可升级也可降级）：
-    新内核先校验现有配置，通过才替换；重启后没跑起来就换回旧版本"""
+    """切换 Xray 内核到指定版本（不指定则为推荐版本，可升级也可降级）：
+    新内核先校验现有配置、再真实连一次，通过才替换；重启后没跑起来就换回旧版本"""
     cur = xray_version()
-    tag = "v" + (tag or xray_latest_tag()).lstrip("v")
+    tag = "v" + (tag or XRAY_GOOD).lstrip("v")
     if tag.lstrip("v") == cur:
         log(f"Xray 已是 {cur}，不用切换")
         return
@@ -180,6 +183,9 @@ def upgrade_xray(tag=None):
     if t.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
         raise RuntimeError(f"Xray {tag} 不兼容当前配置，已放弃升级：{(t.stdout + t.stderr).strip()[-200:]}")
+    if not kernel_test(f"{tmp}/np-xray"):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f"Xray {tag} 没通过连接测试，已放弃切换，仍用 {cur}")
     for f in XRAY_FILES:
         if os.path.exists(f"{XRAY_DIR}/{f}"):
             os.replace(f"{XRAY_DIR}/{f}", f"{XRAY_DIR}/{f}.bak")
@@ -271,8 +277,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-def real_test(host, sni=None):
-    """在本机临时起 Reality 服务端 + 客户端，真的连一次，确认这个伪装站点能用。
+def real_test(host, sni=None, xray=None):
+    """在本机临时起 Reality 服务端 + 客户端，真的连一次，确认这个伪装站点能用。xray：换内核前用新内核测
     sni：客户端用另一个站点名连（换站后还没更新订阅的用户），确认也能通"""
     sni = sni or host
     import uuid as _uuid
@@ -284,14 +290,14 @@ def real_test(host, sni=None):
                "dest": f"{host}:443", "serverNames": list(dict.fromkeys([host, sni])), "privateKey": priv, "shortIds": ["a1b2"]}}}],
            "outbounds": [{"protocol": "freedom"}]}
     cli = {"log": {"loglevel": "none"}, "inbounds": [{"listen": "127.0.0.1", "port": cp, "protocol": "socks"}],
-           "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1", "port": sp,
-                         "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+           "outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": sp,
+                         "id": uid, "encryption": "none", "flow": "xtls-rprx-vision"},
                          "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
                              "serverName": sni, "fingerprint": "chrome", "publicKey": pub, "shortId": "a1b2"}}}]}
     fs, fc = f"{STATE_DIR}/rt-s.json", f"{STATE_DIR}/rt-c.json"
     save(fs, srv); save(fc, cli)
-    ps = subprocess.Popen([XRAY, "run", "-c", fs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    pc = subprocess.Popen([XRAY, "run", "-c", fc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ps = subprocess.Popen([xray or XRAY, "run", "-c", fs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pc = subprocess.Popen([xray or XRAY, "run", "-c", fc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(1.5)
         r = subprocess.run(["curl", "-s", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-x", f"socks5h://127.0.0.1:{cp}",
@@ -489,14 +495,14 @@ def build(cfg, state):
         inbounds.append({"tag": tag, "listen": "0.0.0.0", "port": int(x["port"]), "protocol": "dokodemo-door",
                          "settings": {"address": x["dest"], "port": int(x["dport"]), "network": "tcp"}})
         extra_rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "direct"})
-    # 出口代理（SOCKS5 / HTTP）：派生用户的流量从对应落地出去
+    # 出口代理（SOCKS5 / HTTP）：派生用户的流量从对应落地出去。地址直接写在 settings 里：Xray 26.12.22 起不再认 servers / vnext 嵌套写法
     outbounds = [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
     land_rules = []
     for l in cfg.get("lands") or []:
         srv = {"address": l["host"], "port": int(l["port"])}
         if l.get("user"):
-            srv["users"] = [{"user": l["user"], "pass": l.get("pass", "")}]
-        outbounds.append({"tag": f"land-{l['id']}", "protocol": "http" if l.get("proto") == "http" else "socks", "settings": {"servers": [srv]}})
+            srv["user"], srv["pass"] = l["user"], l.get("pass", "")
+        outbounds.append({"tag": f"land-{l['id']}", "protocol": "http" if l.get("proto") == "http" else "socks", "settings": srv})
         emails = [em(u) for u in users if u.get("lid") == l["id"]]
         if emails:
             land_rules.append({"type": "field", "user": emails, "outboundTag": f"land-{l['id']}"})

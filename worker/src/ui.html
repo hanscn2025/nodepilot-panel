@@ -240,10 +240,6 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .st2:hover{color:var(--strong)}.st2.on{color:var(--strong);font-weight:500}
 .st2.on:after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--strong)}
 .st2 .c{font-size:12px;color:var(--mute);margin-left:5px}
-.sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;align-items:stretch}
-.sgrid>.card{display:flex;flex-direction:column}
-.sgrid>.card>.card-b{flex:1;display:flex;flex-direction:column}
-.acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:auto;padding-top:20px}
 .theme-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .theme-tile{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;text-align:left;cursor:pointer}
 .theme-tile:hover{border-color:var(--ctl-h)}
@@ -331,7 +327,7 @@ select{appearance:auto}
   .stats{gap:10px}.stat{padding:14px 14px 0}.stat .v{font-size:24px}.stat .spk{width:calc(100% + 28px);margin:8px -14px 0}
   .search{width:100%}
   .ev{grid-template-columns:1fr;gap:2px}
-  .sgrid,.theme-grid,.clients{grid-template-columns:1fr}
+  .theme-grid,.clients{grid-template-columns:1fr}
   .hide-m{display:none}
   .ut thead{display:none}
   .ut tr{display:grid;grid-template-columns:1fr auto;gap:8px 12px;padding:12px 16px;border-bottom:1px solid var(--line2);align-items:center}
@@ -1205,17 +1201,23 @@ function nodeActivity(s) {
 }
 
 function nodeSettings(s) {
-  const name = h("input", { value: s.name }), cfh = h("input", { value: s.cf_host || "", placeholder: "n1.example.com" });
-  return h("div", { class: "sgrid" },
-    scard("基本信息", null, field("节点名称", name), field("CDN 域名", cfh, "托管在 Cloudflare 的子域名，IP 受限时使用"),
-      h("div", { class: "acts" }, btn("保存", act(async () => { await api("PATCH", `/api/servers/${s.id}`, { name: name.value, cf_host: cfh.value }); await refresh(); toast("已保存"); }), "pri"))),
-    scard("Agent 与内核", agentOld(s) || xrayOld(s) ? pill("warn", "可升级") : s.agent_version ? pill("ok", "最新") : pill("idle", "未安装"),
-      h("div", { class: "list" }, kv("Agent", h("span", { class: "mono" }, `${s.agent_version || "—"}${agentOld(s) ? ` → ${S.ver.agent}` : ""}`)),
-        kv("Xray 内核", h("span", { class: "mono" }, `${s.xray_version || "—"}${xrayOld(s) ? ` → ${S.ver.xray}` : ""}`)), kv("Agent 自动升级", S.ver.agentAuto ? "开启" : "关闭")),
-      h("div", { class: "acts" }, agentOld(s) && btn("升级 Agent", () => upgradeAgent(s)),
-        h("span", { class: "sp" }), btn("重新生成安装命令", () => resetToken(s), "ghost"))),
-    scard("删除节点", null, h("div", { class: "mute sm" }, "VPS 上的线路保持当前配置，不再自动维护；挂在它下面的加速线路和出口代理一起删除。"),
-      h("div", { class: "acts" }, btn("删除节点", () => confirmDlg("删除节点", `删除「${s.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); go("nodes"); }), "danger"))));
+  const edit = (title, label, key, hint, ph) => () => {
+    const inp = h("input", { value: s[key] || "", placeholder: ph || "" });
+    dialog(title, h("div", {}, field(label, inp, hint)), [["取消"], ["保存", async () => { await api("PATCH", `/api/servers/${s.id}`, { [key]: inp.value }); await saved("已保存"); }, "pri"]]);
+  };
+  const ver = (v) => h("span", { class: "mono" }, v ? `v${String(v).replace(/^v/, "")}` : "—");
+  const st = (v, old, to) => !v ? pill("idle", "未安装") : old ? pill("warn", `可升级到 ${to}`) : pill("ok", "最新");
+  return h("div", { class: "setw stack" },
+    scards(null,
+      srow("节点名称", null, s.name, btn("修改", edit("修改节点名称", "节点名称", "name"))),
+      srow("CDN 域名", s.cf_host ? null : pill("idle", "未设置"), s.cf_host ? h("span", { class: "mono" }, s.cf_host) : "IP 受限时的备用线路",
+        btn(s.cf_host ? "修改" : "设置", edit(s.cf_host ? "修改 CDN 域名" : "设置 CDN 域名", "CDN 域名", "cf_host", "填托管在 Cloudflare 的子域名", "n1.example.com")))),
+    scards(null,
+      srow("Agent", st(s.agent_version, agentOld(s), S.ver.agent), ver(s.agent_version), agentOld(s) && btn("升级", () => upgradeAgent(s))),
+      srow("Xray 内核", xrayNew(s) ? pill("warn", "未验证") : s.xray_version && !xrayOld(s) ? pill("ok", "推荐版本") : st(s.xray_version, xrayOld(s), S.ver.xray), ver(s.xray_version)),
+      srow("安装命令", null, "重装系统或更换 VPS 时使用", btn("重新生成", () => resetToken(s)))),
+    scards(null, srow("删除节点", null, "名下的加速线路和出口代理一起删除，VPS 上的线路保留但不再维护",
+      btn("删除", () => confirmDlg("删除节点", `删除「${s.name}」？此操作不能撤销。`, "删除", async () => { await api("DELETE", `/api/servers/${s.id}`); await refresh(); go("nodes"); }), "danger"))));
 }
 
 // 添加加速线路第一步：选择中转方式
@@ -1634,7 +1636,6 @@ const saved = async (msg) => { await refresh(); render(true); toast(msg); };
 // 弹窗左下角的“清除 / 停用”：换成确认框，不关弹窗
 const askClear = (label, title, text, fn) => [label, () => { confirmDlg(title, text, label, fn); return false; }, "ghost danger"];
 const tip = (t) => h("p", { class: "mute sm", style: "margin:14px 0 0" }, t);
-const scard = (title, state, ...body) => h("div", { class: "card" }, h("div", { class: "card-h" }, h("h3", {}, title), h("span", { class: "sp" }), state), h("div", { class: "card-b" }, body));
 
 function setSecurity() {
   return scards(null,
@@ -1704,6 +1705,7 @@ function upgradeAgent(s) {
 
 // 版本号里的 v 前缀去掉再比
 const xrayOld = (s) => !!S.ver.xray && !!s.xray_version && verLt(s.xray_version.replace(/^v/, ""), S.ver.xray);
+const xrayNew = (s) => !!S.ver.xray && !!s.xray_version && verLt(S.ver.xray, s.xray_version.replace(/^v/, ""));   // 比推荐版本新，我们还没测过
 const canSwitch = (s) => !!s.agent_version && !verLt(s.agent_version, S.ver.xraySwitchMin || "0.19.0");
 SVG.stop = "M6 6h12v12H6z";
 SVG.code = "M16 18l6-6-6-6M8 6l-6 6 6 6";
@@ -1770,19 +1772,20 @@ const restartXray = (s) => xrayAct(s, "restart_xray", "已通知，几秒内重�
 function xrayDialog(s) {
   if (!canSwitch(s)) return dialog(`切换 Xray 版本 · ${s.name}`, h("p", { class: "mute", style: "margin:14px 0 0" }, `切换内核需要 Agent ${S.ver.xraySwitchMin} 以上，这个节点是 ${s.agent_version || "未知"}。`),
     [["关闭"], ["升级 Agent", () => { setTimeout(() => upgradeAgent(s), 0); }, "pri"]]);
-  const cur = (s.xray_version || "").replace(/^v/, ""), latest = S.ver.xray;
-  const list = (S.ver.xrayList || []).length ? S.ver.xrayList : latest ? [{ v: latest, date: "" }] : [];
+  const cur = (s.xray_version || "").replace(/^v/, ""), good = S.ver.xray;
+  const list = [...(S.ver.xrayList || [])];
+  if (good && !list.some((x) => x.v === good)) list.push({ v: good });   // 官方列表只有近期版本，推荐版本始终可选
   let pick = null;
   const go = h("button", { class: "btn pri", disabled: true }, "切换");
   const rows = list.map((x) => {
     const r = h("button", { type: "button", class: "vrow" + (x.v === cur ? " cur" : ""), disabled: x.v === cur, onclick: () => {
       pick = x.v; rows.forEach((y) => y.classList.toggle("on", y === r)); go.disabled = false; go.textContent = `切换到 v${x.v}`; } },
       h("span", { class: "radio" }), h("span", { class: "mono", style: "font-weight:500" }, `v${x.v}`),
-      h("span", { class: "sp" }), x.v === latest ? h("span", { class: "tag" }, "最新") : null, x.v === cur ? h("span", { class: "tag grn" }, "当前") : null);
+      h("span", { class: "sp" }), x.v === good ? h("span", { class: "tag" }, "推荐") : good && verLt(good, x.v) ? h("span", { class: "tag org" }, "未验证") : null, x.v === cur ? h("span", { class: "tag grn" }, "当前") : null);
     return r;
   });
   dialog(`切换 Xray 版本 · ${s.name}`, h("div", {},
-    h("div", { class: "notice warn", style: "margin-top:14px" }, ic("alert"), h("span", { class: "sp" }, "切换后自动重启内核，连接会中断几秒。新版本先校验当前配置，不兼容不会替换；启动失败自动换回原版本。")),
+    h("div", { class: "notice warn", style: "margin-top:14px" }, ic("alert"), h("span", { class: "sp" }, "切换后自动重启内核，连接会中断几秒。新内核先做配置校验和连接测试，不通过不会替换。")),
     list.length ? h("div", { class: "vlist" }, rows) : h("div", { class: "empty" }, "暂时取不到 Xray 版本列表，稍后在 设置 → 更新 里点「检查更新」")), [["取消"]]);
   go.addEventListener("click", act(async () => { if (!pick) return; await api("POST", `/api/servers/${s.id}/action`, { action: "xray_switch", version: pick }); $("#dlg").close(); toast(`已通知，几秒内切换到 v${pick}`); await refresh(); }));
   $("#dlg .dlg-f").append(go);
@@ -1815,7 +1818,7 @@ function setUpdate() {
         h("td", { class: "mono" }, x.agent_version || "—", agentOld(x) ? h("span", { class: "tag org", style: "margin-left:8px" }, "可升级") : h("span", { class: "tag", style: "margin-left:8px" }, "最新")),
         h("td", {}, x.xray_version ? h("span", { class: "row", style: "gap:8px;flex-wrap:nowrap" }, h("span", { class: "dot " + (x.xray_running ? "ok" : x.xray_stopped ? "" : "bad"), title: x.xray_running ? "运行中" : x.xray_stopped ? "已停止" : "未运行" }),
           h("a", { class: "mono lk", href: nodeHref(x.id) }, `v${x.xray_version.replace(/^v/, "")}`),
-          xrayOld(x) ? h("span", { class: "tag org" }, `可升级到 ${V.xray}`) : h("span", { class: "tag" }, "最新")) : "—"),
+          xrayOld(x) ? h("span", { class: "tag org" }, `可升级到 ${V.xray}`) : xrayNew(x) ? h("span", { class: "tag org" }, "未验证") : h("span", { class: "tag" }, "推荐")) : "—"),
         h("td", { class: "act" }, h("div", { class: "row", style: "flex-wrap:nowrap;gap:6px;justify-content:flex-end" },
           agentOld(x) && btn("升级 Agent", () => upgradeAgent(x), "sm")))))))) : h("div", { class: "empty" }, "还没有节点"));
   return [panel, comp];

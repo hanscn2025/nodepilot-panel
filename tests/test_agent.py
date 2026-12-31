@@ -105,7 +105,7 @@ class BuildTest(unittest.TestCase):
     def test_landing_routing(self):
         c, _ = build()
         out = next(o for o in c["outbounds"] if o["tag"] == "land-9")
-        self.assertEqual(out["settings"]["servers"][0], {"address": "1.2.3.4", "port": 1080, "users": [{"user": "u", "pass": "p"}]})
+        self.assertEqual(out["settings"], {"address": "1.2.3.4", "port": 1080, "user": "u", "pass": "p"})
         rule = next(r for r in c["routing"]["rules"] if r.get("outboundTag") == "land-9")
         self.assertEqual(rule["user"], ["u1-l9"])
 
@@ -229,7 +229,7 @@ class ProxyTest(unittest.TestCase):
         l = {"id": 9, "host": "1.2.3.4", "port": 8080, "user": "u", "pass": "p"}
         out = lambda **k: next(o for o in build({**CFG, "lands": [{**l, **k}]})[0]["outbounds"] if o["tag"] == "land-9")
         self.assertEqual((out(proto="http")["protocol"], out(proto="socks")["protocol"], out()["protocol"]), ("http", "socks", "socks"))
-        self.assertEqual(out(proto="http")["settings"]["servers"][0]["users"], [{"user": "u", "pass": "p"}])
+        self.assertEqual(out(proto="http")["settings"]["user"], "u")
 
     def real(self, reply, **k):
         """起一个假代理，用真实 curl 连，看报的原因对不对。reply：依次对每次收到的数据回什么，回完断开"""
@@ -462,14 +462,15 @@ class XrayUpgradeTest(unittest.TestCase):
     def files(self):
         return {f: open(f"{self.d}/{f}").read() for f in agent.XRAY_FILES}
 
-    def run_upgrade(self, test_rc=0, running=True):
+    def run_upgrade(self, test_rc=0, running=True, kernel_ok=True):
         def fake_dl(tag, dest):
+            self.assertEqual(tag, "v" + agent.XRAY_GOOD, "不指定版本就用推荐版本")
             os.makedirs(dest, exist_ok=True)
             for f in agent.XRAY_FILES:
                 with open(f"{dest}/{f}", "w") as fh:
                     fh.write("new")
         sh = lambda *c, **k: subprocess.CompletedProcess(c, test_rc if "-test" in c else 0, "", "bad config" if test_rc else "")
-        with mock.patch.object(agent, "xray_version", return_value="25.1.1"), mock.patch.object(agent, "xray_latest_tag", return_value="v26.1.1"), \
+        with mock.patch.object(agent, "xray_version", return_value="25.1.1"), mock.patch.object(agent, "kernel_test", return_value=kernel_ok), \
              mock.patch.object(agent, "download_xray", side_effect=fake_dl), mock.patch.object(agent, "sh", side_effect=sh), \
              mock.patch.object(agent, "xray_running", return_value=running), mock.patch.object(agent.time, "sleep"):
             agent.upgrade_xray()
@@ -481,11 +482,31 @@ class XrayUpgradeTest(unittest.TestCase):
             for f in agent.XRAY_FILES:
                 with open(f"{dest}/{f}", "w") as fh:
                     fh.write("old-ver")
-        with mock.patch.object(agent, "xray_version", return_value="26.1.1"), mock.patch.object(agent, "xray_latest_tag", side_effect=AssertionError("不该查最新版")), \
+        with mock.patch.object(agent, "xray_version", return_value="26.1.1"), mock.patch.object(agent, "kernel_test", return_value=True), \
              mock.patch.object(agent, "download_xray", side_effect=fake_dl), mock.patch.object(agent, "sh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
              mock.patch.object(agent, "xray_running", return_value=True), mock.patch.object(agent.time, "sleep"):
             agent.upgrade_xray("25.3.6")
         self.assertEqual(set(self.files().values()), {"old-ver"})
+
+    def test_failed_connection_test_keeps_old(self):
+        with self.assertRaisesRegex(RuntimeError, "连接测试"):
+            self.run_upgrade(kernel_ok=False)
+        self.assertEqual(set(self.files().values()), {"old"})
+
+    def test_kernel_test_blames_new_kernel_only(self):
+        conf = {"inbounds": [{"streamSettings": {}}, {"streamSettings": {"realitySettings": {"dest": "a.com:443"}}}]}
+        for new, old, want in ((True, True, True), (False, True, False), (False, False, True)):
+            with mock.patch.object(agent, "load", return_value=conf), \
+                 mock.patch.object(agent, "real_test", side_effect=lambda h, sni=None, xray=None: new if xray else old):
+                self.assertEqual(agent.kernel_test("/x"), want)
+        with mock.patch.object(agent, "load", return_value={}):
+            self.assertTrue(agent.kernel_test("/x"), "没有直连线路就不用测")
+
+    def test_first_install_uses_recommended(self):
+        os.remove(f"{self.d}/np-xray")
+        with mock.patch.object(agent, "download_xray") as dl:
+            agent.ensure_xray()
+        dl.assert_called_once_with("v" + agent.XRAY_GOOD, self.d)
 
     def test_same_version_noop(self):
         with mock.patch.object(agent, "xray_version", return_value="26.1.1"), mock.patch.object(agent, "download_xray") as dl:
