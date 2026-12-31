@@ -9,7 +9,7 @@ agent 不执行面板发来的任意命令。
 """
 import base64, concurrent.futures, hashlib, ipaddress, threading, io, json, os, platform, random, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.request, urllib.error, zipfile
 
-VERSION = "0.26.1"
+VERSION = "0.27.0"
 CONF = "/etc/nodepilot/agent.json"
 STATE_DIR = "/var/lib/nodepilot"
 STATE = f"{STATE_DIR}/state.json"
@@ -480,7 +480,7 @@ def build(cfg, state):
     return {
         "log": {"loglevel": "warning"},
         "stats": {},
-        "api": {"tag": "api", "listen": f"127.0.0.1:{API_PORT}", "services": ["StatsService"]},
+        "api": {"tag": "api", "listen": f"127.0.0.1:{API_PORT}", "services": ["StatsService", "HandlerService"]},
         "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True, "statsUserOnline": True}},
                    "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
         "inbounds": inbounds,
@@ -504,6 +504,40 @@ def conf_hash(conf):
     return h.hexdigest()
 
 
+def added_users(old, new):
+    """新旧配置只差“多了用户”时，返回只含新增用户的入站列表；有别的变化返回 None。
+    减少用户不算：xray 删掉用户不会断开已有的连接，停用、超额的人还能接着用，必须重启"""
+    strip = lambda c: {**c, "inbounds": [{**i, "settings": {**i.get("settings", {}), "clients": None}} for i in c.get("inbounds", [])]}
+    if not old or strip(old) != strip(new):
+        return None
+    out = []
+    for a, b in zip(old["inbounds"], new["inbounds"]):
+        ca, cb = a["settings"].get("clients") or [], b["settings"].get("clients") or []
+        if any(c not in cb for c in ca):
+            return None
+        more = [c for c in cb if c not in ca]
+        if more and not ca:
+            return None                         # 原来一个用户都没有的入站，稳妥起见重启
+        if more:
+            out.append({**b, "settings": {**b["settings"], "clients": more}})
+    return out
+
+
+def hot_add(inbounds):
+    """不重启，直接把新用户加进运行中的 xray。没全部加上返回 False，由调用方重启"""
+    if not inbounds:
+        return False
+    f = f"{STATE_DIR}/adduser.json"
+    try:
+        save(f, {"inbounds": inbounds}, 0o600)
+        r = sh(XRAY, "api", "adu", f"--server=127.0.0.1:{API_PORT}", f)
+        n = re.search(r"Added (\d+) user", r.stdout + r.stderr, re.I)
+        return r.returncode == 0 and bool(n) and int(n[1]) == sum(len(i["settings"]["clients"]) for i in inbounds)
+    finally:
+        if os.path.exists(f):
+            os.remove(f)
+
+
 def apply(cfg, state):
     ensure_xray()
     state["target_extra"] = [h for h in cfg.get("target_extra", []) if re.fullmatch(r"[a-z0-9.-]{4,100}", h)]
@@ -514,10 +548,14 @@ def apply(cfg, state):
     t = sh(XRAY, "run", "-test", "-c", XRAY_CONF_NEW)
     if t.returncode:
         raise RuntimeError("xray 配置检查失败：" + (t.stdout + t.stderr)[-300:])
+    old = load(XRAY_CONF, {})
     os.replace(XRAY_CONF_NEW, XRAY_CONF)
     done = state.pop("xray_conf", None)         # 正在运行的那份配置的指纹；重启成功后才写回
     if done == want and xray_running():         # 内容没变（别的节点改了用户、升级 agent 等）：不重启，用户不断线
         state["xray_conf"] = want
+    elif done and done == conf_hash(old) and xray_running() and hot_add(added_users(old, conf)):
+        state["xray_conf"] = want               # 只多了用户：直接加进去，别人不断线
+        log("已加入新用户，没有重启 xray")
     elif not state.get("xray_stopped"):         # 管理员手动停止了内核：只更新配置，不启动
         if xray_running():
             collect_traffic()                   # 重启会清零 xray 的计数，先把没读的流量收走

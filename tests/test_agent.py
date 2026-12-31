@@ -154,15 +154,19 @@ class ApplyTest(unittest.TestCase):
     def test_restart_only_when_changed(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
-        running, calls, fail = [True], [], [False]
+        running, calls, fail, added = [True], [], [False], [0]
         def sh(*a, **k):
             if a[:2] == ("systemctl", "restart"):
                 calls.append(a); running[0] = not fail[0]
+            if a[1:3] == ("api", "adu"):
+                with open(a[-1]) as f: n = sum(len(i["settings"]["clients"]) for i in json.load(f)["inbounds"])
+                added[0] += n
+                return mock.Mock(returncode=0, stdout=f"Added {0 if fail[0] else n} user(s) in total.", stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
         state = {"keys": {}}
         def go(cfg=CFG):
-            calls.clear()
-            with mock.patch.multiple(agent, XRAY_CONF=f"{d}/x.json", XRAY_CONF_NEW=f"{d}/n.json", STATE=f"{d}/s.json", CERT=f"{d}/c", HY_CERT=f"{d}/h",
+            calls.clear(); added[0] = 0
+            with mock.patch.multiple(agent, STATE_DIR=d, XRAY_CONF=f"{d}/x.json", XRAY_CONF_NEW=f"{d}/n.json", STATE=f"{d}/s.json", CERT=f"{d}/c", HY_CERT=f"{d}/h",
                                      ensure_xray=mock.DEFAULT, for_xray=mock.DEFAULT, collect_traffic=mock.DEFAULT, open_firewall=mock.DEFAULT, sh=sh,
                                      xray_running=lambda: running[0], gen_x25519=lambda: ("PRIV", "PUB"), pick_sni=lambda s: "www.microsoft.com",
                                      ensure_cert=mock.DEFAULT, ensure_hy2_cert=lambda s: "AA"), mock.patch.object(agent.time, "sleep"):
@@ -184,6 +188,24 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(go({**CFG, "users": []}), 0, "手动停止的不启动")
         state.pop("xray_stopped"); running[0] = True
         self.assertEqual(go({**CFG, "users": []}), 1)
+
+        # 只多了用户：直接加，不重启；减少用户、换 UUID、同时改了别的都要重启
+        one, two = CFG["users"][:1], CFG["users"][:2]
+        self.assertEqual(go({**CFG, "users": one}), 1, "原来没有用户的入站不热加")
+        self.assertEqual((go({**CFG, "users": two}), added[0]), (0, 4), "reality / cf / hy2 / cfws 四个入站各加一个")
+        with open(f"{d}/x.json") as f: self.assertIn(two[1]["uuid"], f.read(), "配置文件也要更新，内核自己重启后还在")
+        self.assertFalse(os.path.exists(f"{d}/adduser.json"), "临时文件要删掉")
+        self.assertEqual(go({**CFG, "users": two}), 0)
+        self.assertEqual((go({**CFG, "users": one}), added[0]), (1, 0), "停用的人要马上断开")
+        self.assertEqual((go({**CFG, "users": [{**one[0], "uuid": "x"}]}), added[0]), (1, 0))
+        go({**CFG, "users": one})
+        self.assertEqual((go({**CFG, "users": two, "routes": CFG["routes"][:2]}), added[0]), (1, 0))
+        go({**CFG, "users": one}); fail[0] = True
+        with self.assertRaises(RuntimeError): go({**CFG, "users": two})
+        self.assertEqual(len(calls), 1, "没加成功就退回重启")
+        fail[0], running[0] = False, True
+        go({**CFG, "users": one})
+        self.assertEqual(go(), 1, "出口代理的派生用户还要改路由，重启")
 
 
 class TrafficTest(unittest.TestCase):
