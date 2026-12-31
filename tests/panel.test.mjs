@@ -510,6 +510,46 @@ test("自动备份：定时存一份、可下载和恢复；恢复前先存当�
   assert.equal((await state()).backup.on, false);
 });
 
+test("订阅更新记录：记客户端和时间，线路变了标待更新，浏览器和聊天软件预览不算", async () => {
+  await api("POST", "/api/users", { name: "订阅记录" });
+  const me = async () => (await state()).users.find((u) => u.name === "订阅记录");
+  const u = await me();
+  assert.deepEqual(u.sub, []);
+  await sub(u.sub_token, "", "TelegramBot (like TwitterBot)");
+  await sub(u.sub_token, "", "Mozilla/5.0 (Macintosh) Safari/605");
+  assert.deepEqual((await me()).sub, [], "预览不算更新");
+  await sub(u.sub_token, "", "v2rayN/7.1");
+  let x = await me();
+  assert.equal(x.sub[0].app, "v2rayN"); assert.equal(x.sub[0].stale, false); assert.ok(Date.now() - x.sub[0].at < 60e3);
+  assert.ok(!("sub_info" in x) && !JSON.stringify(await state()).includes('"salt"'));
+  // 换端口后：旧客户端待更新；另一个客户端更新了只影响它自己
+  const s = (await state()).servers.find((v) => v.last_seen && v.routes.some((r) => r.kind === "reality" && r.enabled && r.params.pbk));
+  assert.equal((await api("POST", `/api/servers/${s.id}/action`, { action: "rotate" })).status, 200);
+  assert.equal((await me()).sub[0].stale, true, "线路变了");
+  await sub(u.sub_token, "clash", "clash-verge/v2.4");
+  x = await me();
+  assert.deepEqual(x.sub.map((v) => [v.app, v.stale]), [["Clash Verge", false], ["v2rayN", true]]);
+  await sub(u.sub_token, "", "v2rayN/7.1");
+  assert.ok((await me()).sub.every((v) => !v.stale));
+  // 重置链接后清空
+  await api("POST", `/api/users/${u.id}/reset`);
+  assert.deepEqual((await me()).sub, []);
+  await api("DELETE", `/api/users/${u.id}`);
+});
+
+test("状态缓存：新的检测记录、活动、优选 IP 马上能看到", async () => {
+  const s = (await state()).servers.find((v) => v.last_seen);
+  const n = (await state()).servers.find((v) => v.id === s.id).checks.length;
+  const port = s.routes.find((r) => r.kind === "reality").port;
+  await call("POST", "/api/agent/check", { ctrl_ok: 3, ctrl_tot: 3, results: [{ port, cn_ok: 9, cn_tcp: 9, cn_tot: 9, in_ok: 7, in_tot: 7 }] }, { auth: false, agent: srvToken });
+  const c = (await state()).servers.flatMap((v) => v.checks);
+  assert.ok(c.some((v) => v.detail.some((d) => d.cn_tot === 9 && d.in_tot === 7)), "新检测可见");
+  assert.ok(n >= 0);
+  const e0 = (await state()).events[0].id;
+  await call("POST", "/api/login", { password: "test-password-123" }, { auth: false });
+  assert.ok((await state()).events[0].id > e0, "新活动可见");
+});
+
 test("备份：导出再导入，数据不变，登录密码不变", async () => {
   await api("POST", "/api/settings/telegram", { chat: "12345" }).catch(() => {});
   const ex = await api("GET", "/api/backup");

@@ -777,6 +777,8 @@ function attention() {
       A("warn", `${u.name} 的流量已用 ${Math.floor(used / u.quota * 100)}%`, `套餐 ${fmtBytes(u.quota)}，剩余 ${fmtBytes(Math.max(0, u.quota - used))}${d != null ? `，按近 7 天用量约 ${d} 天后用尽` : ""}。`, "调整限额", edit, "gauge"); }
     if (left != null && left > 0 && left <= 7) A("warn", `${u.name} ${left} 天后到期`, `${fmtDate(u.expire_at)} 到期，到期后自动暂停。`, "续期", edit, "calendar");
   }
+  const old = S.users.filter((u) => u.enabled && !u.blocked && u.sub[0]?.stale && S.now - u.sub[0].at > 12 * 3600e3);   // 客户端一般 6 小时自动更新一次
+  if (old.length) A("info", old.length > 1 ? `${old.length} 个用户还在用旧订阅` : `${old[0].name} 还在用旧订阅`, `${old.length > 1 ? old.slice(0, 5).map((u) => u.name).join("、") + (old.length > 5 ? " 等" : "") + "。" : ""}线路有变动，在客户端更新订阅后生效。`, "查看", () => old.length > 1 ? go("users") : goHash(userHref(old[0].id)), "link");
   if (S.ver.latest && verLt(S.ver.panel, S.ver.latest)) A("info", `NodePilot 有新版本 v${S.ver.latest}`, (S.ver.pending?.[0]?.notes || []).slice(0, 2).join("；") || `当前 v${S.ver.panel}`, "查看更新", () => go("settings", "update"), "up");
   if (onWorkersDev && S.users.length) A("warn", "订阅地址在国内大多打不开", "当前用的是 workers.dev 地址，客户端可能更新不了订阅。", "绑定域名", bindDomain, "globe");
   if (S.backup.on && S.backup.err) A("warn", "加密备份没能发到 Telegram", S.backup.err, "查看", () => go("settings", "backup"), "alert");
@@ -1357,7 +1359,7 @@ function pageUsers() {
   if (!S.users.length) return h("div", { class: "stack" }, sum, h("div", { class: "card empty" }, h("div", {}, "新建用户后，把订阅分享给对方即可使用"), h("div", { style: "margin-top:14px" }, btn("新建用户", addUser, "pri", "plus"))));
   const rels = allRelays(), lands = allLands();
   const tbl = h("div", { class: "tw" }, h("table", { class: "ut utu" },
-    h("thead", {}, h("tr", {}, h("th", {}, "操作"), h("th", {}, "启用"), h("th", {}, "用户"), h("th", { class: "hide-m" }, "状态"), h("th", { class: "hide-t" }, "附加线路"), h("th", {}, "流量"), h("th", { class: "hide-m" }, "到期"))),
+    h("thead", {}, h("tr", {}, h("th", {}, "操作"), h("th", {}, "启用"), h("th", {}, "用户"), h("th", { class: "hide-m" }, "状态"), h("th", { class: "hide-t" }, "附加线路"), h("th", { class: "hide-t" }, "上次更新订阅"), h("th", {}, "流量"), h("th", { class: "hide-m" }, "到期"))),
     h("tbody", {}, S.users.map((u) => {
       const [stT, sc] = userState(u), used = usedOf(u), pct = u.quota ? Math.min(100, used / u.quota * 100) : 0, left = daysLeft(u);
       const on = (sid) => !u.servers || u.servers.includes(sid);
@@ -1374,6 +1376,7 @@ function pageUsers() {
           h("div", {}, h("a", { class: "lk", href: userHref(u.id), style: "font-weight:500", onclick: (e) => e.stopPropagation() }, u.name), h("div", { class: "mute sm nowrap" }, `今日 ${fmtBytes(u.today)}`)))),
         h("td", { class: "hide-m" }, pill(sc, stT)),
         h("td", { class: "hide-t" }, u.servers || nr || nl ? [u.servers ? h("span", { class: "tag" }, `节点 ${u.servers.length}`) : null, nr ? h("span", { class: "tag" }, `加速线路 ${nr}`) : null, nl ? h("span", { class: "tag" }, `出口代理 ${nl}`) : null] : h("span", { class: "mute" }, "—")),
+        h("td", { class: "hide-t nowrap" }, u.sub[0] ? [ago(u.sub[0].at), h("div", { class: "mute sm" }, u.sub[0].app, u.sub[0].stale ? h("span", { class: "tag org", style: "margin-left:6px" }, "待更新") : null)] : h("span", { class: "mute" }, "—")),
         h("td", {}, h("div", { class: "nowrap" }, fmtBytes(used), h("span", { class: "mute" }, u.quota ? ` / ${fmtBytes(u.quota)}` : " / ∞")),
           h("div", { class: "bar" }, h("i", { class: pct >= 100 ? "bad" : pct >= 80 ? "warn" : "", style: `width:${u.quota ? pct : 0}%` }))),
         h("td", { class: "hide-m nowrap" }, u.expire_at ? h("span", { class: "tag " + (left <= 0 ? "red" : left <= 7 ? "org" : "") }, left <= 0 ? "已过期" : `${fmtDate(u.expire_at)} · 剩 ${left} 天`) : h("span", { class: "tag" }, "长期有效")));
@@ -1432,6 +1435,8 @@ function pageUser(u) {
       h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "code mono sp nowrap", style: "overflow:hidden;text-overflow:ellipsis" }, maskUrl(u)),
         btn("复制", () => copy(subUrl(u)), "", "copy"), h("button", { class: "btn icon", "aria-label": "二维码", title: "二维码", onclick: () => shareDialog(u) }, ic("qr"))),
       h("div", { class: "lbl", style: "margin-top:22px" }, "一键导入"), clientTiles(u),
+      h("div", { class: "lbl", style: "margin-top:22px" }, "更新记录"),
+      u.sub.length ? h("div", { class: "list" }, u.sub.map((x) => kv(x.app, h("span", { class: "row" }, x.stale ? pill("warn", "待更新") : null, ago(x.at))))) : h("div", { class: "mute sm" }, "还没有客户端更新过订阅"),
       h("div", { class: "mute sm", style: "margin-top:14px" }, "订阅按客户端自动生成对应格式；节点受限或更换 IP 后，客户端更新订阅即可。")));
   const useCard = card("用量", h("span", { class: "mute sm" }, u.quota ? "本周期" : "累计"),
     h("div", { class: "card-b" },
@@ -1937,12 +1942,19 @@ $("#menuBtn").addEventListener("click", (e) => { e.stopPropagation(); $("#side")
 document.addEventListener("click", (e) => { if (!e.target.closest("#side")) $("#side").classList.remove("open"); });
 $("#logout").addEventListener("click", act(async () => { await api("POST", "/api/logout"); showLogin(); }));
 
+// 5 分钟没有操作就从 15 秒刷新一次降到 1 分钟一次，省 Cloudflare 免费额度；一动就马上刷新
+let active = Date.now(), tick = 0;
+for (const ev of ["pointermove", "pointerdown", "keydown", "scroll"]) document.addEventListener(ev, () => {
+  const idle = Date.now() - active > 300e3; active = Date.now();
+  if (idle && S && !$("#dlg").open && PAGE !== "settings" && !$("#app").classList.contains("hide")) refresh().catch(() => {});
+}, { passive: true, capture: true });
+
 async function start() {
   parseHash();
   try { S = await api("GET", "/api/state"); } catch (e) { return; }
   $("#login").classList.add("hide"); $("#app").classList.remove("hide");
   render(true);
-  clearInterval(timer); timer = setInterval(() => { if (!document.hidden && !$("#dlg").open && PAGE !== "settings") refresh().catch(() => {}); }, 15000);
+  clearInterval(timer); timer = setInterval(() => { if (!document.hidden && !$("#dlg").open && PAGE !== "settings" && (++tick % 4 === 0 || Date.now() - active < 300e3)) refresh().catch(() => {}); }, 15000);
 }
 start().then(() => { if ($("#app").classList.contains("hide")) showSetup(); });
 </script>

@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS users (
   quota INTEGER NOT NULL DEFAULT 0,      -- 字节，0 = 不限
   expire_at INTEGER NOT NULL DEFAULT 0,  -- 毫秒时间戳，0 = 不限
   blocked TEXT NOT NULL DEFAULT '',      -- '' / quota / expired
-  server_ids TEXT NOT NULL DEFAULT ''    -- '' = 全部节点；否则节点 id 的 JSON 数组
+  server_ids TEXT NOT NULL DEFAULT '',   -- '' = 全部节点；否则节点 id 的 JSON 数组
+  sub_info TEXT NOT NULL DEFAULT '{}'    -- 各客户端上次更新订阅：{客户端: {at, keys}}
 );
 
 CREATE TABLE IF NOT EXISTS checks (
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS checks (
   verdict TEXT NOT NULL,              -- ok / port_blocked / ip_blocked / unknown
   detail TEXT NOT NULL                -- JSON：[{port, cn_ok, cn_tot, in_ok, in_tot, verdict}]
 );
+CREATE INDEX IF NOT EXISTS routes_server ON routes(server_id);
 CREATE INDEX IF NOT EXISTS checks_server_at ON checks(server_id, at DESC);
 
 CREATE TABLE IF NOT EXISTS cf_ips (
@@ -111,6 +113,7 @@ CREATE TABLE IF NOT EXISTS landings (
   user_ids TEXT NOT NULL DEFAULT '[]', -- 哪些用户能用这个落地
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS landings_server ON landings(server_id);
 -- 中转入口：端口转发到落地节点的 Reality 端口。
 -- via_id 不为空 = 面板里的另一台节点做中转（agent 自动配置转发，port 是它上面的监听端口）；
 -- via_id 为空 = 第三方转发服务（host:port 是商家给的入口，转发目标由用户在商家后台填）；

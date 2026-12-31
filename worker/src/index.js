@@ -17,7 +17,7 @@ const CF_RANGES = ["104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "188.114.9
 const ipNum = (ip) => ip.split(".").reduce((a, x) => a * 256 + +x, 0);
 const inCf = (ip) => ip4.test(ip) && CF_RANGES.some((c) => { const [b, m] = c.split("/"); return Math.floor(ipNum(ip) / 2 ** (32 - m)) === Math.floor(ipNum(b) / 2 ** (32 - m)); });
 // 版本：面板版本写在这里；agent 最新版本从打包进来的 agent.py 里读
-const PANEL_VERSION = "0.39.1";
+const PANEL_VERSION = "0.40.0";
 const AGENT_LATEST = (AGENT.match(/^VERSION = "([\d.]+)"/m) || [])[1] || "0";
 const AGENT_SELF_UPGRADE = "0.14.0";   // 从这个版本起 agent 认识 upgrade 动作
 // 公开版仓库（导出时替换）。还是占位符 = 自己用 wrangler 部署的私有版，不检查更新
@@ -246,7 +246,7 @@ async function refreshBlocked(env) {
 
 /* ---------------- 表结构 ---------------- */
 // 新装：按 schema.sql 建全部表。老库升级：补上后来加的列。版本号存在 settings.schema，一致就跳过
-const SCHEMA_V = "16";
+const SCHEMA_V = "17";
 const ADD_COLS = [
   ["users", "up INTEGER NOT NULL DEFAULT 0"], ["users", "down INTEGER NOT NULL DEFAULT 0"],
   ["users", "quota INTEGER NOT NULL DEFAULT 0"], ["users", "expire_at INTEGER NOT NULL DEFAULT 0"],
@@ -262,6 +262,7 @@ const ADD_COLS = [
   ["servers", "metrics TEXT NOT NULL DEFAULT '{}'"],
   ["users", "server_ids TEXT NOT NULL DEFAULT ''"],
   ["servers", "cdn_info TEXT NOT NULL DEFAULT '{}'"],
+  ["users", "sub_info TEXT NOT NULL DEFAULT '{}'"],
 ];
 let schemaOk = false;
 async function ensureSchema(env) {
@@ -397,20 +398,43 @@ async function publicStatus(req, env) {
   }) });
 }
 
+// 历史数据（封锁检测、活动、往日流量）平时不变，缓存在内存里，变了才重读，省 D1 读取额度。
+// checks / events 看自增序号有没有变；在面板里做任何修改都清空；其他实例改的最多晚 10 分钟看到
+let CACHE = {};
+async function cached(k, ver, ttl, load) {
+  const c = CACHE[k];
+  if (c && c.ver === ver && now() - c.at < ttl) return c.v;
+  const v = await load();
+  CACHE[k] = { ver, at: now(), v };
+  return v;
+}
+
 async function state(env) {
-  const servers = (await env.DB.prepare("SELECT * FROM servers ORDER BY id").all()).results;
-  const routes = (await env.DB.prepare("SELECT * FROM routes ORDER BY id").all()).results;
-  const ips = (await env.DB.prepare("SELECT * FROM cf_ips ORDER BY rank").all()).results;
-  const users = (await env.DB.prepare("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids FROM users ORDER BY id").all()).results;
-  const day = (await env.DB.prepare("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?").bind(today()).all()).results;
+  const q = (sql, ...a) => env.DB.prepare(sql).bind(...a);
+  const [servers, routes, users, day, lands, rels, sets, seqs, bk] = (await env.DB.batch([
+    q("SELECT * FROM servers ORDER BY id"),
+    q("SELECT * FROM routes ORDER BY id"),
+    q("SELECT id,name,uuid,sub_token,enabled,created_at,up,down,quota,expire_at,blocked,server_ids,sub_info FROM users ORDER BY id"),
+    q("SELECT server_id, user_id, up, down FROM traffic_daily WHERE day=?", today()),
+    q("SELECT id,server_id,name,host,port,user,pass,enabled,info,user_ids,salt FROM landings ORDER BY id"),
+    q("SELECT * FROM relays ORDER BY id"),
+    q("SELECT k, v FROM settings WHERE k NOT LIKE 'diag:%'"),
+    q("SELECT name, seq FROM sqlite_sequence WHERE name IN ('checks','events')"),
+    q("SELECT at FROM backups WHERE kind='auto' ORDER BY at DESC LIMIT 1"),
+  ])).map((x) => x.results);
+  const set = Object.fromEntries(sets.map((x) => [x.k, x.v])), seq = Object.fromEntries(seqs.map((x) => [x.name, x.seq]));
+  const ids = servers.map((s) => s.id).join();
+  const ips = await cached("ips", ids, 60e3, async () => (await q("SELECT * FROM cf_ips ORDER BY rank").all()).results);
+  const events = await cached("events", seq.events || 0, 600e3, async () => (await q("SELECT * FROM events ORDER BY id DESC LIMIT 40").all()).results);
+  const checks = await cached("checks", `${seq.checks || 0}|${ids}`, 600e3, async () => !servers.length ? [] :
+    (await env.DB.batch(servers.map((s) => q("SELECT at,verdict,detail FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 24", s.id)))).map((x) => x.results));
   for (const u of users) {
+    u.sub = subStatus(u, subKeys(u, servers, routes, lands, rels)); delete u.sub_info;
     u.servers = userServers(u); delete u.server_ids;
     u.today = day.filter((d) => d.user_id === u.id).reduce((a, d) => a + d.up + d.down, 0);
   }
-  const events = (await env.DB.prepare("SELECT * FROM events ORDER BY id DESC LIMIT 40").all()).results;
-  const lands = (await env.DB.prepare("SELECT id,server_id,name,host,port,user,pass,enabled,info,user_ids FROM landings ORDER BY id").all()).results;
-  const rels = (await env.DB.prepare("SELECT * FROM relays ORDER BY id").all()).results;
-  for (const s of servers) {
+  for (const l of lands) delete l.salt;
+  for (const [i, s] of servers.entries()) {
     delete s.token_hash;
     s.landings = lands.filter((l) => l.server_id === s.id).map((l) => ({ ...l, info: JSON.parse(l.info || "{}"), user_ids: JSON.parse(l.user_ids || "[]") }));
     s.routes = routes.filter((r) => r.server_id === s.id).map((r) => ({ ...r, params: JSON.parse(r.params) }));
@@ -420,8 +444,7 @@ async function state(env) {
     });
     s.relay_for = rels.filter((x) => x.via_id === s.id).map((x) => ({ id: x.id, name: x.name, port: x.port, to: servers.find((y) => y.id === x.server_id)?.name || "" }));
     s.cf_ips = ips.filter((x) => x.server_id === s.id);
-    s.checks = (await env.DB.prepare("SELECT at,verdict,detail FROM checks WHERE server_id=? ORDER BY at DESC LIMIT 24").bind(s.id).all())
-      .results.map((c) => ({ ...c, detail: JSON.parse(c.detail) }));
+    s.checks = checks[i].map((c) => ({ ...c, detail: JSON.parse(c.detail) }));
     s.actions = JSON.parse(s.actions);
     s.alerts = JSON.parse(s.alerts || "{}");
     s.target_info = JSON.parse(s.target_info || "{}");
@@ -430,23 +453,20 @@ async function state(env) {
     s.metrics = JSON.parse(s.metrics || "{}");
     s.today = day.filter((d) => d.server_id === s.id).reduce((a, d) => a + d.up + d.down, 0);
   }
-  const tg = { configured: !!(await setting(env, "tg_token")), chat: (await setting(env, "tg_chat")) || "" };
-  const cfToken = !!(await setting(env, "cf_token"));
-  const gpToken = !!(await setting(env, "gp_token"));
-  const twofa = !!(await setting(env, "totp_secret"));
-  const statusKey = !!(await setting(env, "status_key"));
-  const backup = { on: !!(await setting(env, "bk_key")), sent: +(await setting(env, "bk_sent")) || 0, err: (await setting(env, "bk_err")) || "",
-    last: (await env.DB.prepare("SELECT at FROM backups WHERE kind='auto' ORDER BY at DESC LIMIT 1").first())?.at || 0 };
-  const upd = JSON.parse((await setting(env, "upd_latest")) || "{}");
-  const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: (await setting(env, "agent_auto")) !== "0",
+  const tg = { configured: !!set.tg_token, chat: set.tg_chat || "" };
+  const cfToken = !!set.cf_token, gpToken = !!set.gp_token, twofa = !!set.totp_secret, statusKey = !!set.status_key;
+  const backup = { on: !!set.bk_key, sent: +set.bk_sent || 0, err: set.bk_err || "", last: bk[0]?.at || 0 };
+  const upd = JSON.parse(set.upd_latest || "{}");
+  const ver = { panel: PANEL_VERSION, agent: AGENT_LATEST, selfUpgrade: AGENT_SELF_UPGRADE, agentAuto: set.agent_auto !== "0",
     upstream: UPSTREAM.includes("__") ? "" : UPSTREAM, latest: upd.v || "", checkedAt: upd.at || 0,
-    ghRepo: (await setting(env, "gh_repo")) || "", ghToken: !!(await setting(env, "gh_token")),
-    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse((await setting(env, "xray_latest")) || "{}").v || "",
-    xrayList: JSON.parse((await setting(env, "xray_releases")) || "{}").list || [], xraySwitchMin: XRAY_SWITCH_MIN };
+    ghRepo: set.gh_repo || "", ghToken: !!set.gh_token,
+    pending: upd.hist || [], changelog: CHANGELOG.slice(0, 6), xray: JSON.parse(set.xray_latest || "{}").v || "",
+    xrayList: JSON.parse(set.xray_releases || "{}").list || [], xraySwitchMin: XRAY_SWITCH_MIN };
   // 最近 30 天的流量明细（北京时间）：总趋势、每个节点每天、每个用户近 7 天、本月
   const dayAgo = (n) => new Date(now() + 8 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
   const since = dayAgo(29), week = dayAgo(6), month = today().slice(0, 8) + "01";
-  const rows = (await env.DB.prepare("SELECT day, server_id, user_id, up+down AS b FROM traffic_daily WHERE day>=?").bind(since).all()).results;
+  const past = await cached("traffic", today(), 600e3, async () => (await q("SELECT day, server_id, user_id, up+down AS b FROM traffic_daily WHERE day>=? AND day<?", since, today()).all()).results);
+  const rows = [...past, ...day.map((d) => ({ day: today(), server_id: d.server_id, user_id: d.user_id, b: d.up + d.down }))];
   const byDay = {};
   for (const r of rows) byDay[r.day] = (byDay[r.day] || 0) + r.b;
   const trend = Object.keys(byDay).sort().map((day) => ({ day, bytes: byDay[day] }));
@@ -572,10 +592,11 @@ async function importBackup(env, b) {
     }
   }
   st.push(env.DB.prepare("DELETE FROM checks"), env.DB.prepare("DELETE FROM traffic_daily"));   // 旧面板的检测记录和流量明细对不上新数据
-  // 让每台 agent 重新拉一次配置：版本号用当前时间，保证比 agent 手里的大（只 +1 可能刚好撞上，agent 就不会更新）；
+  // 让每台 agent 重新拉一次配置：版本号用当前时间（毫秒），保证比 agent 手里的大（只 +1 可能刚好撞上，agent 就不会更新）；
   // 备份里没执行完的指令作废；心跳时间算刚刚，免得恢复旧备份后误报离线
-  st.push(env.DB.prepare("UPDATE servers SET version=?, applied_version=0, actions='[]', last_seen=CASE WHEN last_seen IS NULL THEN NULL ELSE ? END").bind(Math.floor(now() / 1000), now()));
+  st.push(env.DB.prepare("UPDATE servers SET version=?, applied_version=0, actions='[]', last_seen=CASE WHEN last_seen IS NULL THEN NULL ELSE ? END").bind(now(), now()));
   await env.DB.batch(st);   // 一个事务：要么全部导入，要么一点不改
+  CACHE = {};
   return counts;
 }
 
@@ -658,6 +679,7 @@ async function restoreBackup(env, d, from) {
 async function admin(req, env, url) {
   const p = url.pathname, m = req.method;
   if (m !== "GET" && req.headers.get("x-np") !== "1") return bad("bad request");
+  if (m !== "GET") CACHE = {};
   const body = m === "GET" || m === "DELETE" ? {} : await req.json().catch(() => ({}));
   let r;
 
@@ -990,7 +1012,7 @@ async function admin(req, env, url) {
   }
   if ((r = p.match(/^\/api\/users\/(\d+)\/reset$/)) && m === "POST") {
     // 换订阅地址和 UUID：旧链接、旧节点全部失效
-    await env.DB.prepare("UPDATE users SET uuid=?, sub_token=? WHERE id=?").bind(crypto.randomUUID(), rand(24), +r[1]).run();
+    await env.DB.prepare("UPDATE users SET uuid=?, sub_token=?, sub_info='{}' WHERE id=?").bind(crypto.randomUUID(), rand(24), +r[1]).run();
     await bumpAll(env);
     return json({ ok: true });
   }
@@ -1522,7 +1544,7 @@ async function cron(env) {
   await refreshBlocked(env);
   const old = new Date(now() - 120 * 86400 * 1000).toISOString().slice(0, 10);
   await env.DB.prepare("DELETE FROM traffic_daily WHERE day<?").bind(old).run();
-  await env.DB.prepare("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)").run();
+  await env.DB.prepare("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 1000").run();
   await autoBackup(env).catch((e) => console.log("自动备份失败", e.message));
 }
 
@@ -1535,6 +1557,7 @@ async function agentCfIps(req, env, s) {
     env.DB.prepare("DELETE FROM cf_ips WHERE server_id=?").bind(s.id),
     ...list.map((x, i) => env.DB.prepare("INSERT INTO cf_ips (server_id, ip, ms, rank, at) VALUES (?,?,?,?,?)").bind(s.id, x.ip, Math.round(+x.ms), i + 1, t)),
   ]);
+  delete CACHE.ips;
   return json({ ok: true });
 }
 
@@ -1727,11 +1750,59 @@ function subFormat(req, url) {
   return "v2ray";
 }
 
-async function subscription(env, token, fmt, subUrl) {
+/* 订阅更新记录：users.sub_info = {客户端名: {at, keys}}。
+   keys = 这次订阅里每条线路的关键参数（地址、端口、密钥）的指纹；和现在的对不上，说明这个客户端还在用旧线路。
+   只看已有线路有没有变或被删：新加的线路、CDN 优选 IP 变化不影响已有节点，不算 */
+function subKeys(u, servers, routes, lands, rels) {
+  const h = (...a) => { let x = 5381; for (const c of a.join("|")) x = (x * 33 ^ c.charCodeAt(0)) >>> 0; return x.toString(36); };
+  const out = {};
+  for (const s of servers) {
+    if (!userOn(u, s.id)) continue;
+    const rs = routes.filter((r) => r.server_id === s.id && r.enabled);
+    for (const r of rs) {
+      const p = typeof r.params === "string" ? JSON.parse(r.params) : r.params;
+      if (r.kind === "reality" && p.pbk) out[`${s.id}:r`] = h(s.public_ip, r.port, p.pbk, p.sid, p.sni);
+      if (r.kind === "hy2" && p.pin) out[`${s.id}:h`] = h(s.public_ip, r.port, p.pin, p.sni);
+      if ((r.kind === "cf" || r.kind === "cfws") && s.cf_host) out[`${s.id}:${r.kind}`] = h(s.cf_host, r.port, p.path);
+    }
+    if (rs.some((r) => r.kind === "reality")) for (const r of rels.filter((x) => x.server_id === s.id && x.enabled && !x.sub_url && relayFor(x, u.id)))
+      out[`t${r.id}`] = h(r.via_id ? servers.find((v) => v.id === r.via_id)?.public_ip : r.host, r.port);
+    for (const l of lands.filter((x) => x.server_id === s.id && x.enabled && landFor(x, u.id))) out[`l${l.id}`] = h(l.salt);
+  }
+  return out;
+}
+function subStatus(u, cur) {
+  const list = Object.entries(JSON.parse(u.sub_info || "{}"))
+    .map(([app, x]) => ({ app, at: x.at, stale: Object.keys(x.keys || {}).some((k) => cur[k] !== x.keys[k]) }));
+  return list.sort((a, b) => b.at - a.at);
+}
+// 从 User-Agent 认客户端；浏览器打开、聊天软件抓链接预览不算更新订阅
+function subApp(ua) {
+  if (/bot|preview|whatsapp|facebook|slack|curl|wget|python/i.test(ua)) return "";
+  const known = [[/clash-?verge/i, "Clash Verge"], [/flclash/i, "FlClash"], [/shadowrocket/i, "Shadowrocket"], [/v2rayng/i, "v2rayNG"], [/v2rayn/i, "v2rayN"],
+    [/hiddify/i, "Hiddify"], [/karing/i, "Karing"], [/stash/i, "Stash"], [/sing-box|\bsf[aimt]\b/i, "sing-box"], [/clash|mihomo/i, "Clash"]].find(([re]) => re.test(ua));
+  if (known) return known[1];
+  if (/mozilla/i.test(ua)) return "";
+  return ua.split(/[\/\s(]/)[0].replace(/[^\w.+-]/g, "").slice(0, 24) || "其他客户端";
+}
+async function logSub(env, u, ua) {
+  const app = subApp(ua);
+  if (!app || u.blocked) return;
+  const [sv, ro, la, re] = (await env.DB.batch(["SELECT id, public_ip, cf_host FROM servers WHERE status!='new'", "SELECT * FROM routes", "SELECT * FROM landings", "SELECT * FROM relays"]
+    .map((x) => env.DB.prepare(x)))).map((x) => x.results);
+  const info = JSON.parse(u.sub_info || "{}"), keys = subKeys(u, sv, ro, la, re), old = info[app];
+  if (old && now() - old.at < 600e3 && JSON.stringify(old.keys) === JSON.stringify(keys)) return;   // 有的客户端更新很勤，10 分钟内没变化不重复写
+  info[app] = { at: now(), keys };
+  const keep = Object.entries(info).filter(([, x]) => now() - x.at < 60 * 864e5).sort((a, b) => b[1].at - a[1].at).slice(0, 5);
+  await env.DB.prepare("UPDATE users SET sub_info=? WHERE id=?").bind(JSON.stringify(Object.fromEntries(keep)), u.id).run();
+}
+
+async function subscription(env, token, fmt, subUrl, ua = "") {
   const u = await env.DB.prepare("SELECT * FROM users WHERE sub_token=? AND enabled=1").bind(token).first();
   if (!u) return null;
   const info = `upload=${u.up}; download=${u.down}; total=${u.quota}; expire=${Math.floor(u.expire_at / 1000)}`;
   const nodes = u.blocked ? [] : await nodeList(env, u);
+  await logSub(env, u, ua).catch((e) => console.log("订阅记录失败", e.message));
   if (fmt === "clash") return { body: asClash(nodes, subUrl), info, type: "text/yaml; charset=utf-8", file: "NodePilot.yaml" };
   if (fmt === "clash-proxies") {
     const ps = clashProxies(nodes);
@@ -1761,7 +1832,7 @@ export default {
 
       let r;
       if ((r = p.match(/^\/s\/([A-Za-z0-9]{16,64})$/))) {
-        const sub = await subscription(env, r[1], subFormat(req, url), url.origin + url.pathname);
+        const sub = await subscription(env, r[1], subFormat(req, url), url.origin + url.pathname, req.headers.get("user-agent") || "");
         if (sub == null) return new Response("Not Found", { status: 404 });
         const hd = { "content-type": sub.type, "cache-control": "no-store", "profile-update-interval": "6", "subscription-userinfo": sub.info };
         if (sub.file) hd["content-disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(sub.file)}`;
